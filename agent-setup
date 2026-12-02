@@ -240,7 +240,8 @@ def doctor():
         import yaml
         c = yaml.safe_load(open(HOME / ".hermes/config.yaml"))
         line("ok" if c.get("memory", {}).get("write_approval") else "WARN", "Hermes memory.write_approval on")
-        line("note" if c.get("memory", {}).get("provider") == "holographic" else "ok", "Hermes holographic fact store: no approval gate (see notes)")
+        on = c.get("memory", {}).get("provider") == "holographic"
+        line("note" if on else "ok", "Hermes holographic fact store is ON: no approval gate for its facts" if on else "Hermes external fact store is off (built-in memory only)")
     except Exception as e: line("WARN", f"cannot read Hermes config ({e})")
     print("\n".join(out)); print("\nok = fine, WARN = look at it, note = known and accepted"); return 0
 
