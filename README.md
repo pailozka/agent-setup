@@ -22,6 +22,12 @@ Rules: every change reviewed by me; agents never commit or push; no automatic me
 | `doctor` | setup health: tools, key files, permission drift in every project | no |
 | `check PROJECT --yes` | do Claude, Hermes and Codex load PROJECT's `AGENTS.md`? (asks each to quote its first bold rules; one retry) | yes: the project's rules |
 | `review FILE --yes` | same file to the three agents, prints three critiques | yes: the file's text |
+| `handoff [DIR] [--write]` | draft a handoff from git state and the vault note; flags a stale one | no |
+| `diff-review [DIR] --yes` | the three agents critique your uncommitted diff (refuses on secret patterns) | yes: the diff |
+| `audit-memory` | scan agent memory for size, age, numeric-heavy files, secret patterns | no |
+| `verify FILE` | referenced paths exist? number paragraphs without a source? | no |
+| `trial log/report` | two-week trial counter in `~/.local/state/agent-setup/` | no |
+| `ask "Q" --yes` | decision question to the three agents | yes: the question |
 | `start [DIR] [--agent auto\|claude\|codex\|hermes]` | start the main agent; auto = Claude, else Codex, else Hermes | no |
 
 `--dry-run` on `check`, `review` and `start` shows what would run. Needs `**bold**` rule phrases in `AGENTS.md` for `check`.

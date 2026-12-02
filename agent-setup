@@ -7,9 +7,16 @@
   agent-setup ask "QUESTION" --yes           put a decision question to all 3 agents; prints each answer (sends it out)
   agent-setup start [DIR] [--agent auto|claude|codex|hermes]
                                              start the main agent in DIR; auto = Claude, else Codex, else Hermes
-Add --dry-run to check, review or start to see what would run without sending anything.
+  agent-setup handoff [DIR] [--write]        draft a handoff from git + vault note; flags a stale one (--write saves a draft file)
+  agent-setup diff-review [DIR] [--range A..B] --yes
+                                             3 agents critique your uncommitted diff (refuses if it matches a secret pattern)
+  agent-setup audit-memory                   read-only scan of Claude/Hermes/Codex memory: size, age, results, secrets
+  agent-setup verify FILE                    do the paths in a report exist? which number paragraphs have no source?
+  agent-setup trial log "text" --type repeat|prevented|wrong|irrelevant [--agent A --project P] | trial report
+                                             two-week trial counter, stored outside any repo
+Add --dry-run to check, review, ask, diff-review or start to see what would run without sending anything.
 """
-import argparse, json, os, re, shutil, stat, subprocess, sys
+import argparse, json, os, re, shutil, stat, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -29,44 +36,23 @@ def run_agent(cmd, timeout, cwd=None):
     return ("ok" if r.returncode == 0 else f"exit {r.returncode}"), r.stdout
 
 
-# ---------- pixel animation (stderr, real terminals only) ----------
-import threading, time
-class Anim:
-    """Small walking pixel creature shown while agents work. Off when not a TTY, NO_COLOR, or AGENT_SETUP_NO_ANIM set."""
-    BODY = [" ▄████▄ ", " █▘██▝█ ", " ██████ "]
-    LEGS = [" ▐▌  ▐▌ ", "  ▐▌▐▌  "]
-    def __init__(self, label="working"):
-        force = os.environ.get("AGENT_SETUP_ANIM") == "force"
-        self.on = force or (sys.stderr.isatty() and not os.environ.get("NO_COLOR") and not os.environ.get("AGENT_SETUP_NO_ANIM"))
-        self.label, self.stop, self.t = label, threading.Event(), None
-    def frame(self, i, secs):
-        off = abs((i % 28) - 14)  # walk right and back
-        pad = " " * off
-        rows = [pad + r for r in self.BODY] + [pad + self.LEGS[i % 2]]
-        rows.append(f"{self.label} {secs}s")
-        return rows
-    def _run(self):
-        i, t0 = 0, time.time()
-        sys.stderr.write("\n" * 5)
-        while not self.stop.is_set():
-            rows = self.frame(i, int(time.time() - t0))
-            sys.stderr.write("\033[5A" + "".join(f"\033[2K\033[38;5;208m{r}\033[0m\n" if k < 4 else f"\033[2K{r}\n" for k, r in enumerate(rows)))
-            sys.stderr.flush(); i += 1; self.stop.wait(0.12)
-        sys.stderr.write("\033[5A\033[J"); sys.stderr.flush()
-    def __enter__(self):
-        if self.on: self.t = threading.Thread(target=self._run, daemon=True); self.t.start()
-        return self
-    def __exit__(self, *a):
-        if self.t: self.stop.set(); self.t.join()
-
 class Flow:
     """Live flow diagram on stderr: a dot travels to each agent while it works, then ✔ and its time. Same off-switches as Anim."""
     W = 14
     def __init__(self, label, futs):
         force = os.environ.get("AGENT_SETUP_ANIM") == "force"
-        self.on = force or (sys.stderr.isatty() and not os.environ.get("NO_COLOR") and not os.environ.get("AGENT_SETUP_NO_ANIM"))
+        # AGENT_SETUP_ANIM=force skips the TTY test (for tests only; piped output then contains escape codes)
+        self.on = force or (sys.stderr.isatty() and not os.environ.get("NO_COLOR") and not os.environ.get("AGENT_SETUP_NO_ANIM")
+                            and shutil.get_terminal_size().columns >= 80)
         self.label, self.futs, self.done, self.stop, self.t = label, futs, {}, threading.Event(), None
         self.t0 = time.time()
+    @staticmethod
+    def failed(f):
+        if f.exception() is not None: return True
+        r = f.result()
+        if isinstance(r, tuple) and len(r) == 3 and isinstance(r[0], bool): return not r[0]   # check(): (ok, status, out)
+        if isinstance(r, tuple) and len(r) == 2 and isinstance(r[0], str): return r[0] != "ok"  # run_agent(): (status, out)
+        return False
     def frame(self, tick):
         now = time.time() - self.t0
         for n, f in self.futs.items():
@@ -76,7 +62,10 @@ class Flow:
         for k, n in enumerate(names):
             br = "└" if k == len(names) - 1 else "├"
             if n in self.done:
-                arrow, state = "━" * self.W + "►", f"\033[38;5;71m✔ {n.upper():7} {int(self.done[n])}s\033[0m"
+                bad = self.failed(self.futs[n])
+                arrow = ("─" if bad else "━") * self.W + "►"
+                state = (f"\033[38;5;160m✘ {n.upper():7} {int(self.done[n])}s\033[0m" if bad
+                         else f"\033[38;5;71m✔ {n.upper():7} {int(self.done[n])}s\033[0m")
             else:
                 pos = (tick + k * 4) % self.W
                 arrow = "─" * pos + "\033[38;5;208m●\033[0m" + "─" * (self.W - 1 - pos) + "►"
@@ -254,6 +243,180 @@ def doctor():
     except Exception as e: line("WARN", f"cannot read Hermes config ({e})")
     print("\n".join(out)); print("\nok = fine, WARN = look at it, note = known and accepted"); return 0
 
+# ---------- shared helpers for the newer commands ----------
+SECRET = re.compile(r"(sk-[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{12,}|token-[a-z0-9]{5}:[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{16,}|(?i:password|api[_-]?key|secret)\s*[:=]\s*['\"]?[A-Za-z0-9/+_-]{12,})")
+
+def _git(d, *a):
+    r = subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+def vault_note(d):
+    notes = HOME / "vaults/ll-pc/01 Projects"
+    n = re.sub(r"[^a-z0-9]", "", d.name.lower())
+    for p in sorted(notes.glob("*.md")):
+        k = re.sub(r"[^a-z0-9]", "", p.stem.lower())
+        if k == n or (len(k) > 3 and (n in k or k in n)): return p
+    return None
+
+def build_cmds(prompt, cwd="/tmp"):
+    return {"claude": ["claude", "-p", prompt, "--tools", ""],
+            "hermes": ["hermes", "chat", "--provider", "custom:einfra", "--model", "gpt-oss-120b", "--toolsets", "todo",
+                       "--ignore-rules", "--oneshot", "--quiet", "--max-turns", "2", "--run-budget", "35", "--in", cwd, "--query", prompt],
+            "codex": ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-C", cwd, prompt]}
+
+def fanout(prompt, label):
+    with ThreadPoolExecutor(3) as ex:
+        futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in build_cmds(prompt).items()}
+        with Flow(label, futs): res = {n: f.result() for n, f in futs.items()}
+    return res
+
+# ---------- handoff ----------
+def handoff(d, write):
+    d = Path(d).expanduser().resolve()
+    if not d.is_dir(): sys.exit(f"{d}: not a folder")
+    isgit = bool(_git(d, "rev-parse", "--is-inside-work-tree"))
+    hdir = d / ".claude/handoffs"
+    hs = sorted(hdir.glob("*.md"), key=lambda p: p.stat().st_mtime) if hdir.exists() else []
+    changed = _git(d, "status", "--short").splitlines() if isgit else []
+    stale = []
+    if hs:
+        t = hs[-1].stat().st_mtime
+        for l in changed:
+            f = d / l[3:].strip().split(" -> ")[-1]
+            if ".claude/handoffs" in str(f): continue
+            try:
+                if f.is_file() and f.stat().st_mtime > t: stale.append(l[3:].strip())
+            except OSError: pass
+        lc = _git(d, "log", "-1", "--format=%ct")
+        if lc and int(lc) > t: stale.append("(a commit is newer than the handoff)")
+    note = vault_note(d); nxt, last = [], ""
+    if note:
+        txt = note.read_text(errors="replace")
+        m = re.search(r"Next actions.*?\n((?:.*\n)*?)(?=\n## |\Z)", txt)
+        nxt = [re.sub(r"\s*- \[ \]\s*", "", l)[:140] for l in (m.group(1) if m else "").splitlines() if re.match(r"\s*- \[ \]", l)][:6]
+        rows = [l for l in txt.splitlines() if re.match(r"\| 20\d\d-\d\d-\d\d \|", l)]
+        last = rows[-1][:240] if rows else ""
+    now = time.strftime("%Y-%m-%d %H:%M")
+    out = [f"# Handoff draft: {d.name}", "",
+           f"- Drafted by agent-setup on {now}. **Fill the TODO sections, then review before relying on it.**",
+           f"- Project: `{d}`", f"- Branch: `{_git(d, 'branch', '--show-current') or '-'}`", "", "## State (from git)"]
+    out += [f"- Changed files ({len(changed)}):"] + [f"  - `{l.strip()}`" for l in changed[:15]] + (["  - ..."] if len(changed) > 15 else [])
+    out += ["- Recent commits:"] + [f"  - {l}" for l in _git(d, "log", "-5", "--format=%h %cs %s").splitlines()]
+    out += ["", "## Previous handoff"]
+    if hs:
+        age = int((time.time() - hs[-1].stat().st_mtime) / 3600)
+        out.append(f"- Newest: `{hs[-1].name}` ({age} h old)")
+        out.append("- **STALE:** these changed after it: " + ", ".join(f"`{x}`" for x in stale[:6]) if stale else "- Looks current (nothing changed after it).")
+    else: out.append("- None found.")
+    out += ["", "## From the vault note" + (f" (`{note.name}`)" if note else " (no note matched)")]
+    out += [f"- Open: {a}" for a in nxt] or ["- (no open next actions found)"]
+    if last: out.append(f"- Latest log row: {last}")
+    out += ["", "## Decisions made (TODO)", "", "## Pending work, in order (TODO)", "", "## Blockers and open questions (TODO)", "",
+            "## Do not (TODO: rules from this project's AGENTS.md or CLAUDE.md)", ""]
+    text = "\n".join(out)
+    if not write: print(text); return 0
+    hdir.mkdir(parents=True, exist_ok=True)
+    f = hdir / f"{time.strftime('%Y-%m-%d-%H%M%S')}-draft-handoff.md"
+    if f.exists(): sys.exit(f"{f} exists")
+    f.write_text(text + "\n"); print(f"wrote {f}"); return 0
+
+# ---------- diff-review ----------
+DQ = ("You are a read-only code reviewer. Do not use tools. Below is a git diff. List at most 5 problems: bugs, risky "
+      "changes, missing tests, anything that looks unintended. One line each: 'SEVERITY(high/med/low) | file or hunk | why'. "
+      "If none, say NONE.\n\n=== DIFF ===\n")
+
+def diff_review(d, rng, yes, dry):
+    d = Path(d).expanduser().resolve()
+    if not _git(d, "rev-parse", "--is-inside-work-tree"): sys.exit(f"{d}: not a Git repo")
+    diff = _git(d, "diff", rng) if rng else _git(d, "diff", "HEAD")
+    untracked = [] if rng else _git(d, "ls-files", "--others", "--exclude-standard").splitlines()
+    if not diff and not untracked: sys.exit("no changes to review")
+    text = diff + ("\n\n(untracked files, content not shown: " + ", ".join(untracked[:20]) + ")" if untracked else "")
+    if SECRET.search(text): sys.exit("the diff matches a secret pattern; nothing was sent. Remove it and retry.")
+    if len(text) > MAX: sys.exit(f"diff is {len(text)} chars, over the {MAX} limit; use --range on a smaller change")
+    if dry: print(f"would send a {len(text)}-char diff of {d.name} to claude, hermes, codex"); return 0
+    if not yes: sys.exit("diff-review sends the diff to Anthropic, e-infra and OpenAI. Re-run with --yes (or --dry-run).")
+    res = fanout(DQ + text, "reviewing diff")
+    flags = {}
+    for n, (status, out) in res.items():
+        lines = [l for l in out.splitlines() if "|" in l]
+        flags[n] = lines[:5]
+        print(f"\n=== {n} ===\n" + (f"({status})" if status != "ok" else ("\n".join(lines[:5]) or (out.strip()[:300] or "(no output)"))))
+    hit = sorted(n for n, l in flags.items() if l)
+    print(f"\nflagged something: {', '.join(hit) or 'nobody'}. Disagreement is the useful part: check items only one agent raised against the diff yourself.")
+    return 0
+
+# ---------- audit-memory ----------
+def audit_memory():
+    import collections
+    root = HOME / ".claude/projects"; rows = []
+    for f in root.glob("*/memory/*.md"):
+        if f.name == "MEMORY.md": continue
+        t = f.read_text(errors="replace"); m = re.match(r"---\n(.*?)\n---\n(.*)", t, re.S)
+        meta, body = (m.group(1), m.group(2)) if m else ("", t)
+        typ = (re.search(r"^\s*type:\s*(\S+)", meta, re.M) or [0, "?"])[1]
+        nums = len(re.findall(r"\b\d+\.\d+\b|\bRMSE\b|\bR2\b|doi:|10\.\d{4}/", body))
+        rows.append((f, typ, (time.time() - f.stat().st_mtime) / 86400, nums, bool(SECRET.search(body)), len(t)))
+    print(f"Claude memory: {len(rows)} files, {sum(r[5] for r in rows)//1024} KB, {len({r[0].parts[-3] for r in rows})} projects")
+    print("  types:", dict(collections.Counter(r[1] for r in rows)))
+    print(f"  older than 90 days: {sum(r[2] > 90 for r in rows)} | untyped: {sum(r[1] == '?' for r in rows)} | secret-pattern hits: {sum(r[4] for r in rows)}")
+    for r in sorted(rows, key=lambda r: -r[3])[:5]: print(f"  numeric-heavy ({r[3]:3}): {r[0].parts[-3][-28:]}/{r[0].name[:40]} ({int(r[2])} d)")
+    for r in [r for r in rows if r[4]][:5]: print(f"  SECRET PATTERN: {r[0]}")
+    h = HOME / ".hermes"
+    try:
+        import sqlite3
+        n = sqlite3.connect(f"file:{h}/memory_store.db?mode=ro", uri=True).execute("select count(*) from facts").fetchone()[0]
+        prov = re.search(r"^\s*provider:\s*(\S*)", (h / "config.yaml").read_text().split("memory:")[1][:600], re.M)
+        print(f"Hermes: MEMORY+USER {sum((h/'memories'/x).stat().st_size for x in ('MEMORY.md','USER.md'))} bytes; fact store {n} facts (provider now: {prov.group(1) if prov and prov.group(1) else 'none'})")
+    except Exception as e: print(f"Hermes: could not read ({e})")
+    cm = HOME / ".codex/memories"
+    print(f"Codex: {len(list(cm.glob('*'))) if cm.exists() else 0} files in memories/")
+    print("Not checked: contradictions between agents, paraphrased results, whether a file is still true.")
+    return 0
+
+# ---------- verify ----------
+def verify(f):
+    f = Path(f).expanduser().resolve()
+    if not f.is_file(): sys.exit(f"{f}: not a file")
+    txt = f.read_text(errors="replace"); base = f.parent
+    paths = sorted(set(re.findall(r"`((?:~|\.{0,2}/|[\w-]+/)[\w./~ -]*\.[A-Za-z0-9]{1,6})`", txt)))
+    missing = []
+    for p in paths:
+        q = Path(p.replace("~", str(HOME))) if p.startswith(("~", "/")) else None
+        cands = [q] if q else [base / p] + [x / p for x in list(base.parents)[:3]]
+        if not any(c.exists() for c in cands): missing.append(p)
+    flagged = []
+    for para in re.split(r"\n\s*\n", txt):
+        if len(re.findall(r"\b\d+\.\d+\b|\b\d+(?:\.\d+)?\s?%|p\s*[<=]\s*0", para)) >= 2 and not re.search(r"`[^`]*[./][^`]*`|doi|10\.\d{4}/|https?://|\[[0-9, ]+\]|Table|Fig", para, re.I):
+            flagged.append(re.sub(r"\s+", " ", para)[:90])
+    root = _git(base, "rev-parse", "--show-toplevel")
+    print(f"{f.name}: {len(paths)} referenced paths, {len(missing)} missing; {len(flagged)} paragraphs with several numbers but no source")
+    print(f"revision: {_git(base, 'rev-parse', '--short', 'HEAD') or 'not in Git'}" + (f" (uncommitted changes in repo: {len(_git(base, 'status', '--short').splitlines())})" if root else ""))
+    for m in missing[:10]: print(f"  MISSING path: {m}")
+    for p in flagged[:6]: print(f"  NO SOURCE near numbers: {p}...")
+    print("Heuristic only: it shows where numbers lack a pointer, not whether they are right.")
+    return 1 if missing else 0
+
+# ---------- trial ----------
+TRIAL = HOME / ".local/state/agent-setup/trial.jsonl"
+KINDS = ("repeat", "prevented", "wrong", "irrelevant")
+
+def trial(action, text, kind, agent, project, days):
+    import collections, json as _j
+    if action == "log":
+        if not text or kind not in KINDS: sys.exit(f"usage: trial log \"what happened\" --type {'|'.join(KINDS)} [--agent A] [--project P]")
+        TRIAL.parent.mkdir(parents=True, exist_ok=True)
+        with open(TRIAL, "a") as fh: fh.write(_j.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "type": kind, "agent": agent, "project": project, "text": text[:300]}) + "\n")
+        print(f"logged ({kind})"); return 0
+    rows = [_j.loads(l) for l in open(TRIAL)] if TRIAL.exists() else []
+    cut = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - days * 86400)); rows = [r for r in rows if r["t"] >= cut]
+    print(f"trial log, last {days} days: {len(rows)} entries (stored in {TRIAL}, outside any repo)")
+    for k in KINDS: print(f"  {k:11} {sum(r['type'] == k for r in rows)}")
+    by = collections.Counter((r["agent"] or "-", r["type"]) for r in rows)
+    for (a, k), c in sorted(by.items()): print(f"    {a:8} {k:11} {c}")
+    print("Count 'prevented' only when a note or rule was actually used and you can point to the earlier mistake.")
+    return 0
+
 def main():
     ap = argparse.ArgumentParser(prog="agent-setup", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -262,11 +425,22 @@ def main():
     for name in ("check", "review"):
         c = sub.add_parser(name); c.add_argument("path"); c.add_argument("--yes", action="store_true"); c.add_argument("--dry-run", action="store_true")
     q = sub.add_parser("ask"); q.add_argument("question"); q.add_argument("--yes", action="store_true"); q.add_argument("--dry-run", action="store_true")
+    h = sub.add_parser("handoff"); h.add_argument("dir", nargs="?", default="."); h.add_argument("--write", action="store_true")
+    dr = sub.add_parser("diff-review"); dr.add_argument("dir", nargs="?", default="."); dr.add_argument("--range"); dr.add_argument("--yes", action="store_true"); dr.add_argument("--dry-run", action="store_true")
+    sub.add_parser("audit-memory")
+    v = sub.add_parser("verify"); v.add_argument("file")
+    tr = sub.add_parser("trial"); tr.add_argument("action", choices=["log", "report"]); tr.add_argument("text", nargs="?")
+    tr.add_argument("--type", dest="kind"); tr.add_argument("--agent", default=""); tr.add_argument("--project", default=""); tr.add_argument("--days", type=int, default=14)
     t = sub.add_parser("start"); t.add_argument("dir", nargs="?", default=".")
     t.add_argument("--agent", choices=["auto", "claude", "codex", "hermes"], default="auto"); t.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     if a.cmd == "status": return subprocess.call([sys.executable, str(STATUS), a.days])
     if a.cmd == "doctor": return doctor()
+    if a.cmd == "handoff": return handoff(a.dir, a.write)
+    if a.cmd == "diff-review": return diff_review(a.dir, a.range, a.yes, a.dry_run)
+    if a.cmd == "audit-memory": return audit_memory()
+    if a.cmd == "verify": return verify(a.file)
+    if a.cmd == "trial": return trial(a.action, a.text, a.kind, a.agent, a.project, a.days)
     if a.cmd == "check": return check(a.path, a.yes, a.dry_run)
     if a.cmd == "review": return review(a.path, a.yes, a.dry_run)
     if a.cmd == "ask": return ask(a.question, a.yes, a.dry_run)
