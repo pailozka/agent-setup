@@ -14,6 +14,10 @@
   agent-setup verify FILE                    do the paths in a report exist? which number paragraphs have no source?
   agent-setup trial log "text" --type repeat|prevented|wrong|irrelevant [--agent A --project P] | trial report
                                              two-week trial counter, stored outside any repo
+  agent-setup init                           detect installed agent CLIs, write ~/.config/agent-setup/agents.json
+  agent-setup agents                         list configured agents (kind, model, role) and groups
+review, ask and diff-review accept --group NAME or --agents a,b,c: an "agent" is a named instance
+(CLI kind + model + optional role text), so one CLI can be several agents, e.g. group claude-trio.
 Add --dry-run to check, review, ask, diff-review or start to see what would run without sending anything.
 """
 import argparse, json, os, re, shutil, stat, subprocess, sys, threading, time
@@ -64,12 +68,12 @@ class Flow:
             if n in self.done:
                 bad = self.failed(self.futs[n])
                 arrow = ("─" if bad else "━") * self.W + "►"
-                state = (f"\033[38;5;160m✘ {n.upper():7} {int(self.done[n])}s\033[0m" if bad
-                         else f"\033[38;5;71m✔ {n.upper():7} {int(self.done[n])}s\033[0m")
+                state = (f"\033[38;5;160m✘ {n.upper()[:16]:16} {int(self.done[n])}s\033[0m" if bad
+                         else f"\033[38;5;71m✔ {n.upper()[:16]:16} {int(self.done[n])}s\033[0m")
             else:
                 pos = (tick + k * 4) % self.W
                 arrow = "─" * pos + "\033[38;5;208m●\033[0m" + "─" * (self.W - 1 - pos) + "►"
-                state = f"{'⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[tick % 10]} {n.upper():7} {int(now)}s"
+                state = f"{'⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[tick % 10]} {n.upper()[:16]:16} {int(now)}s"
             rows.append(f"                    {br}─{arrow} {state}")
         return rows
     def _run(self):
@@ -109,7 +113,7 @@ def check(project, yes, dry):
     if dry:
         print(f"project: {project}\nexpects any of: {can}\nwould ask: claude, hermes, codex"); return 0
     if not yes: sys.exit("check sends the project's rules to Anthropic, e-infra and OpenAI. Re-run with --yes (or --dry-run).")
-    with ThreadPoolExecutor(3) as ex:
+    with ThreadPoolExecutor(8) as ex:
         def judge(c):
             status, out = run_agent(c, TIMEOUT, project)
             ok = status == "ok" and "no rules loaded" not in norm(out) and any(x in norm(out) for x in can)
@@ -132,21 +136,17 @@ RQ = ("You are a read-only reviewer. Do not use tools. Below is a file. List at 
       "claims, inconsistencies, risks. One line each: 'SEVERITY(high/med/low) | quote or location | why'. If you find "
       "none, say NONE. Do not rewrite the file.\n\n=== FILE ===\n")
 
-def review(f, yes, dry):
+def review(f, yes, dry, names=None):
     f = Path(f).expanduser().resolve()
     if not f.is_file(): sys.exit(f"{f}: not a file")
     txt = f.read_text(errors="replace")
     if len(txt) > MAX: sys.exit(f"{f.name}: {len(txt)} chars, over the {MAX} limit")
     prompt = RQ + txt
-    cmds = {"claude": ["claude", "-p", prompt, "--tools", ""],
-            "hermes": ["hermes", "chat", "--provider", "custom:einfra", "--model", "gpt-oss-120b", "--toolsets", "todo",
-                       "--ignore-rules", "--oneshot", "--quiet", "--max-turns", "2", "--run-budget", "35", "--in", "/tmp",
-                       "--query", prompt],
-            "codex": ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-C", "/tmp", prompt]}
+    cmds = build_cmds(prompt, "/tmp", names)
     if dry:
         print(f"would send {f.name} ({len(txt)} chars) to: {', '.join(cmds)}"); return 0
     if not yes: sys.exit("review sends the file's text to Anthropic, e-infra and OpenAI. Re-run with --yes (or --dry-run).")
-    with ThreadPoolExecutor(3) as ex:
+    with ThreadPoolExecutor(8) as ex:
         futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in cmds.items()}
         with Flow("reviewing", futs): res = {n: f.result() for n, f in futs.items()}
         for n in futs:
@@ -160,16 +160,13 @@ def review(f, yes, dry):
 AQ = ("You are advising on a decision. Do not use tools. Answer in at most 4 lines: your pick (one option), the main "
       "reason, the main risk, and what you could not verify. Be blunt.\n\nQUESTION:\n")
 
-def ask(q, yes, dry):
+def ask(q, yes, dry, names=None):
     if len(q) > MAX: sys.exit("question too long")
     prompt = AQ + q
-    cmds = {"claude": ["claude", "-p", prompt, "--tools", ""],
-            "hermes": ["hermes", "chat", "--provider", "custom:einfra", "--model", "gpt-oss-120b", "--toolsets", "todo",
-                       "--ignore-rules", "--oneshot", "--quiet", "--max-turns", "2", "--run-budget", "35", "--in", "/tmp", "--query", prompt],
-            "codex": ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-C", "/tmp", prompt]}
+    cmds = build_cmds(prompt, "/tmp", names)
     if dry: print(f"would send {len(q)} chars to: {', '.join(cmds)}"); return 0
     if not yes: sys.exit("ask sends the question to Anthropic, e-infra and OpenAI. No secrets in it. Re-run with --yes (or --dry-run).")
-    with ThreadPoolExecutor(3) as ex:
+    with ThreadPoolExecutor(8) as ex:
         futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in cmds.items()}
         with Flow("asking 3 agents", futs): res = {n: f.result() for n, f in futs.items()}
         for n in futs:
@@ -243,6 +240,76 @@ def doctor():
     except Exception as e: line("WARN", f"cannot read Hermes config ({e})")
     print("\n".join(out)); print("\nok = fine, WARN = look at it, note = known and accepted"); return 0
 
+# ---------- agent instances (config) ----------
+CONF = HOME / ".config/agent-setup/agents.json"
+DEFAULT_CONF = {
+    "agents": {"claude": {"kind": "claude"},
+               "hermes": {"kind": "hermes", "provider": "custom:einfra", "model": "gpt-oss-120b"},
+               "codex": {"kind": "codex"}},
+    "groups": {"default": ["claude", "hermes", "codex"]}}
+EXAMPLE_ROLES = {"skeptic": "You are a skeptical methodologist. Look for unsupported claims and hidden assumptions.",
+                 "implementer": "You are a careful implementer. Look for bugs, edge cases and missing tests."}
+
+def load_conf():
+    try: return json.load(open(CONF))
+    except Exception: return DEFAULT_CONF
+
+def agent_cmd(name, spec, prompt, cwd):
+    """One agent instance = a CLI kind + optional model, provider and role text. The same kind can appear many times."""
+    kind = spec.get("kind", name); role = spec.get("role", "")
+    p = (role + "\n\n" if role else "") + prompt
+    model = spec.get("model")
+    if kind == "claude":
+        return ["claude", "-p", p, "--tools", ""] + (["--model", model] if model else [])
+    if kind == "codex":
+        return ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-C", cwd] + (["-m", model] if model else []) + [p]
+    if kind == "hermes":
+        return ["hermes", "chat", "--provider", spec.get("provider", "custom:einfra"), "--model", model or "gpt-oss-120b",
+                "--toolsets", "todo", "--ignore-rules", "--oneshot", "--quiet", "--max-turns", "2", "--run-budget", "35",
+                "--in", cwd, "--query", p]
+    if kind == "custom" and spec.get("cmd"):
+        return [x.replace("{prompt}", p) for x in spec["cmd"]]
+    sys.exit(f"agent '{name}': unknown kind '{kind}' (use claude, codex, hermes or custom with a cmd list)")
+
+def pick_names(conf, agents, group):
+    if agents: names = [x.strip() for x in agents.split(",") if x.strip()]
+    elif group:
+        if group not in conf.get("groups", {}): sys.exit(f"unknown group '{group}'; known: {', '.join(conf.get('groups', {}))}")
+        names = conf["groups"][group]
+    else: names = conf.get("groups", {}).get("default") or list(conf["agents"])
+    bad = [n for n in names if n not in conf["agents"]]
+    if bad: sys.exit(f"unknown agent(s): {', '.join(bad)}; known: {', '.join(conf['agents'])}")
+    return names
+
+def build_cmds(prompt, cwd="/tmp", names=None):
+    conf = load_conf(); names = names or pick_names(conf, None, None)
+    return {n: agent_cmd(n, conf["agents"][n], prompt, cwd) for n in names}
+
+def agents_cmd():
+    conf = load_conf(); src = CONF if CONF.exists() else "built-in default (run `agent-setup init` to create a config)"
+    print(f"config: {src}")
+    for n, sp in conf["agents"].items():
+        kind = sp.get("kind", n); exe = {"claude": "claude", "codex": "codex", "hermes": "hermes"}.get(kind) or (sp.get("cmd") or [""])[0]
+        print(f"  {n:18} kind={kind:7} model={sp.get('model', '-'):14} role={'yes' if sp.get('role') else '-':3} cli={'found' if shutil.which(exe) else 'MISSING'}")
+    for g, m in conf.get("groups", {}).items(): print(f"  group {g}: {', '.join(m)}")
+    return 0
+
+def init_cmd():
+    if CONF.exists(): print(f"{CONF} exists; not touched. Edit it, or delete it to start over."); return agents_cmd()
+    have = {k: bool(shutil.which(k)) for k in ("claude", "codex", "hermes")}
+    conf = {"agents": {}, "groups": {}}
+    for k, ok in have.items():
+        if ok: conf["agents"][k] = DEFAULT_CONF["agents"][k]
+    conf["groups"]["default"] = list(conf["agents"])
+    if have["claude"]:
+        conf["agents"].update({"claude-haiku": {"kind": "claude", "model": "haiku"},
+                               "claude-sonnet-skeptic": {"kind": "claude", "model": "sonnet", "role": EXAMPLE_ROLES["skeptic"]},
+                               "claude-opus-impl": {"kind": "claude", "model": "opus", "role": EXAMPLE_ROLES["implementer"]}})
+        conf["groups"]["claude-trio"] = ["claude-haiku", "claude-sonnet-skeptic", "claude-opus-impl"]
+    CONF.parent.mkdir(parents=True, exist_ok=True); CONF.write_text(json.dumps(conf, indent=2) + "\n")
+    print(f"wrote {CONF}\nfound CLIs: " + ", ".join(k for k, v in have.items() if v) + "\nA found CLI is not proof it works: run `agent-setup ask \"hello\" --dry-run`, then a real `ask`.")
+    return agents_cmd()
+
 # ---------- shared helpers for the newer commands ----------
 SECRET = re.compile(r"(sk-[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{12,}|token-[a-z0-9]{5}:[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{16,}|(?i:password|api[_-]?key|secret)\s*[:=]\s*['\"]?[A-Za-z0-9/+_-]{12,})")
 
@@ -258,15 +325,9 @@ def vault_note(d):
         if k == n or (len(k) > 3 and (n in k or k in n)): return p
     return None
 
-def build_cmds(prompt, cwd="/tmp"):
-    return {"claude": ["claude", "-p", prompt, "--tools", ""],
-            "hermes": ["hermes", "chat", "--provider", "custom:einfra", "--model", "gpt-oss-120b", "--toolsets", "todo",
-                       "--ignore-rules", "--oneshot", "--quiet", "--max-turns", "2", "--run-budget", "35", "--in", cwd, "--query", prompt],
-            "codex": ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-C", cwd, prompt]}
-
-def fanout(prompt, label):
-    with ThreadPoolExecutor(3) as ex:
-        futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in build_cmds(prompt).items()}
+def fanout(prompt, label, names=None):
+    with ThreadPoolExecutor(8) as ex:
+        futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in build_cmds(prompt, "/tmp", names).items()}
         with Flow(label, futs): res = {n: f.result() for n, f in futs.items()}
     return res
 
@@ -325,7 +386,7 @@ DQ = ("You are a read-only code reviewer. Do not use tools. Below is a git diff.
       "changes, missing tests, anything that looks unintended. One line each: 'SEVERITY(high/med/low) | file or hunk | why'. "
       "If none, say NONE.\n\n=== DIFF ===\n")
 
-def diff_review(d, rng, yes, dry):
+def diff_review(d, rng, yes, dry, names=None):
     d = Path(d).expanduser().resolve()
     if not _git(d, "rev-parse", "--is-inside-work-tree"): sys.exit(f"{d}: not a Git repo")
     diff = _git(d, "diff", rng) if rng else _git(d, "diff", "HEAD")
@@ -334,9 +395,9 @@ def diff_review(d, rng, yes, dry):
     text = diff + ("\n\n(untracked files, content not shown: " + ", ".join(untracked[:20]) + ")" if untracked else "")
     if SECRET.search(text): sys.exit("the diff matches a secret pattern; nothing was sent. Remove it and retry.")
     if len(text) > MAX: sys.exit(f"diff is {len(text)} chars, over the {MAX} limit; use --range on a smaller change")
-    if dry: print(f"would send a {len(text)}-char diff of {d.name} to claude, hermes, codex"); return 0
+    if dry: print(f"would send a {len(text)}-char diff of {d.name} to {', '.join(names or pick_names(load_conf(), None, None))}"); return 0
     if not yes: sys.exit("diff-review sends the diff to Anthropic, e-infra and OpenAI. Re-run with --yes (or --dry-run).")
-    res = fanout(DQ + text, "reviewing diff")
+    res = fanout(DQ + text, "reviewing diff", names)
     flags = {}
     for n, (status, out) in res.items():
         lines = [l for l in out.splitlines() if "|" in l]
@@ -422,11 +483,13 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("status"); s.add_argument("days", nargs="?", default="30")
     sub.add_parser("doctor")
+    sub.add_parser("agents"); sub.add_parser("init")
     for name in ("check", "review"):
         c = sub.add_parser(name); c.add_argument("path"); c.add_argument("--yes", action="store_true"); c.add_argument("--dry-run", action="store_true")
-    q = sub.add_parser("ask"); q.add_argument("question"); q.add_argument("--yes", action="store_true"); q.add_argument("--dry-run", action="store_true")
+        if name == "review": c.add_argument("--agents"); c.add_argument("--group")
+    q = sub.add_parser("ask"); q.add_argument("question"); q.add_argument("--yes", action="store_true"); q.add_argument("--dry-run", action="store_true"); q.add_argument("--agents"); q.add_argument("--group")
     h = sub.add_parser("handoff"); h.add_argument("dir", nargs="?", default="."); h.add_argument("--write", action="store_true")
-    dr = sub.add_parser("diff-review"); dr.add_argument("dir", nargs="?", default="."); dr.add_argument("--range"); dr.add_argument("--yes", action="store_true"); dr.add_argument("--dry-run", action="store_true")
+    dr = sub.add_parser("diff-review"); dr.add_argument("dir", nargs="?", default="."); dr.add_argument("--range"); dr.add_argument("--yes", action="store_true"); dr.add_argument("--dry-run", action="store_true"); dr.add_argument("--agents"); dr.add_argument("--group")
     sub.add_parser("audit-memory")
     v = sub.add_parser("verify"); v.add_argument("file")
     tr = sub.add_parser("trial"); tr.add_argument("action", choices=["log", "report"]); tr.add_argument("text", nargs="?")
@@ -437,13 +500,15 @@ def main():
     if a.cmd == "status": return subprocess.call([sys.executable, str(STATUS), a.days])
     if a.cmd == "doctor": return doctor()
     if a.cmd == "handoff": return handoff(a.dir, a.write)
-    if a.cmd == "diff-review": return diff_review(a.dir, a.range, a.yes, a.dry_run)
+    if a.cmd == "diff-review": return diff_review(a.dir, a.range, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group))
     if a.cmd == "audit-memory": return audit_memory()
     if a.cmd == "verify": return verify(a.file)
     if a.cmd == "trial": return trial(a.action, a.text, a.kind, a.agent, a.project, a.days)
     if a.cmd == "check": return check(a.path, a.yes, a.dry_run)
-    if a.cmd == "review": return review(a.path, a.yes, a.dry_run)
-    if a.cmd == "ask": return ask(a.question, a.yes, a.dry_run)
+    if a.cmd == "agents": return agents_cmd()
+    if a.cmd == "init": return init_cmd()
+    if a.cmd == "review": return review(a.path, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group))
+    if a.cmd == "ask": return ask(a.question, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group))
     return start(a.dir, a.agent, a.dry_run)
 
 if __name__ == "__main__":

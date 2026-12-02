@@ -43,3 +43,17 @@ Limits: the interactive screens of `start` for Codex and Hermes are untested; Cl
 | `sync.sh` | copies the live originals here; run before committing |
 
 The originals stay where each tool expects them; this repo holds copies for history and backup.
+
+## Agents are instances, not tools
+`agent-setup init` writes `~/.config/agent-setup/agents.json` (outside this repo). An agent is a name plus a CLI kind
+(`claude`, `codex`, `hermes` or `custom` with a `cmd` list using `{prompt}`), an optional `model` and an optional `role` text.
+The same kind can appear several times, so one Claude Code install can be "claude 1, 2, 3" with different models and roles.
+
+```json
+{"agents": {"claude-haiku": {"kind": "claude", "model": "haiku"},
+            "claude-skeptic": {"kind": "claude", "model": "sonnet", "role": "You are a skeptical methodologist."},
+            "codex": {"kind": "codex"}},
+ "groups": {"default": ["claude-haiku", "codex"], "trio": ["claude-haiku", "claude-skeptic", "codex"]}}
+```
+`agent-setup ask "Q" --group trio --yes` or `--agents claude-haiku,codex`. Copies of one model share blind spots, so their
+agreement is weaker evidence than agreement between different vendors; the tool shows each answer and never an average.
