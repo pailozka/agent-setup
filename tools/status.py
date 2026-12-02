@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only morning status: repos active in the last N days -> branch, changed files, newest handoff, first open vault action."""
-import re, subprocess, sys, time
+import re, shlex, subprocess, sys, time
 from pathlib import Path
 
 DAYS = int(sys.argv[1]) if len(sys.argv) > 1 else 30
@@ -52,5 +52,5 @@ for root in ROOTS:
                      hs[-1].name[:42] if hs else "-", repo))
 for ts, name, br, dirty, h, repo in sorted(rows, key=lambda r: r[0], reverse=True):
     act = first_action(repo)
-    print(f"{name}  [{br}]  changed={dirty}  last={time.strftime('%m-%d', time.localtime(ts))}\n   handoff: {h}\n   next: {act}")
+    print(f"{name}  [{br}]  changed={dirty}  last={time.strftime('%m-%d', time.localtime(ts))}\n   handoff: {h}\n   next: {act}\n   run:  agent-setup start {shlex.quote(str(repo))}")
 print(f"\n{len(rows)} repos with commits in the last {DAYS} days. Read-only.")

@@ -57,3 +57,7 @@ The same kind can appear several times, so one Claude Code install can be "claud
 ```
 `agent-setup ask "Q" --group trio --yes` or `--agents claude-haiku,codex`. Copies of one model share blind spots, so their
 agreement is weaker evidence than agreement between different vendors; the tool shows each answer and never an average.
+
+## Trust: send log and tests
+- Every command that sends text out prints `sending N chars (sha …) to: agents` and appends a metadata line (time, command, agents, size, hash; never the text) to `~/.local/state/agent-setup/sent.log`. Read it with `agent-setup log [N]`. It records attempts, not deliveries, and the hash covers the raw input, not the wrapper prompt.
+- `python3 -m unittest discover -s tests` runs 16 offline tests (no agent CLI is called; HOME is isolated for the safety tests).

@@ -14,13 +14,14 @@
   agent-setup verify FILE                    do the paths in a report exist? which number paragraphs have no source?
   agent-setup trial log "text" --type repeat|prevented|wrong|irrelevant [--agent A --project P] | trial report
                                              two-week trial counter, stored outside any repo
+  agent-setup log [N]                        what was sent where and when (metadata only, never the text)
   agent-setup init                           detect installed agent CLIs, write ~/.config/agent-setup/agents.json
   agent-setup agents                         list configured agents (kind, model, role) and groups
 review, ask and diff-review accept --group NAME or --agents a,b,c: an "agent" is a named instance
 (CLI kind + model + optional role text), so one CLI can be several agents, e.g. group claude-trio.
 Add --dry-run to check, review, ask, diff-review or start to see what would run without sending anything.
 """
-import argparse, json, os, re, shutil, stat, subprocess, sys, threading, time
+import argparse, hashlib, json, os, re, shutil, stat, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -113,6 +114,7 @@ def check(project, yes, dry):
     if dry:
         print(f"project: {project}\nexpects any of: {can}\nwould ask: claude, hermes, codex"); return 0
     if not yes: sys.exit("check sends the project's rules to Anthropic, e-infra and OpenAI. Re-run with --yes (or --dry-run).")
+    log_send("check", list(cmds), CQ)
     with ThreadPoolExecutor(8) as ex:
         def judge(c):
             status, out = run_agent(c, TIMEOUT, project)
@@ -146,6 +148,7 @@ def review(f, yes, dry, names=None):
     if dry:
         print(f"would send {f.name} ({len(txt)} chars) to: {', '.join(cmds)}"); return 0
     if not yes: sys.exit("review sends the file's text to Anthropic, e-infra and OpenAI. Re-run with --yes (or --dry-run).")
+    log_send("review", list(cmds), txt)
     with ThreadPoolExecutor(8) as ex:
         futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in cmds.items()}
         with Flow("reviewing", futs): res = {n: f.result() for n, f in futs.items()}
@@ -166,9 +169,10 @@ def ask(q, yes, dry, names=None):
     cmds = build_cmds(prompt, "/tmp", names)
     if dry: print(f"would send {len(q)} chars to: {', '.join(cmds)}"); return 0
     if not yes: sys.exit("ask sends the question to Anthropic, e-infra and OpenAI. No secrets in it. Re-run with --yes (or --dry-run).")
+    log_send("ask", list(cmds), q)
     with ThreadPoolExecutor(8) as ex:
         futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in cmds.items()}
-        with Flow("asking 3 agents", futs): res = {n: f.result() for n, f in futs.items()}
+        with Flow(f"asking {len(cmds)} agents", futs): res = {n: f.result() for n, f in futs.items()}
         for n in futs:
             status, out = res[n]
             body = out.strip().split("\n\nsession_id:")[0].strip()
@@ -310,6 +314,23 @@ def init_cmd():
     print(f"wrote {CONF}\nfound CLIs: " + ", ".join(k for k, v in have.items() if v) + "\nA found CLI is not proof it works: run `agent-setup ask \"hello\" --dry-run`, then a real `ask`.")
     return agents_cmd()
 
+# ---------- send log: what left this machine, where, and when (metadata only, never the text) ----------
+SENT = HOME / ".local/state/agent-setup/sent.log"
+
+def log_send(kind, names, text):
+    """Record that a send was attempted (metadata only: the hash covers the raw input, not the wrapper prompt). Never aborts the send."""
+    h = hashlib.sha256(text.encode()).hexdigest()[:12]
+    print(f"sending {len(text)} chars (sha {h}) to: {', '.join(names)}", file=sys.stderr)
+    try:
+        SENT.parent.mkdir(parents=True, exist_ok=True)
+        with open(SENT, "a") as fh: fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {kind} (attempted) -> {','.join(names)} chars={len(text)} sha={h}\n")
+    except OSError as e:
+        print(f"warning: could not write the send log ({e}); sending anyway", file=sys.stderr)
+
+def show_log(n):
+    if not SENT.exists(): print("nothing sent yet"); return 0
+    print(f"{SENT} (metadata only, never the text):"); print("".join(SENT.read_text().splitlines(True)[-max(n, 1):]), end=""); return 0
+
 # ---------- shared helpers for the newer commands ----------
 SECRET = re.compile(r"(sk-[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{12,}|token-[a-z0-9]{5}:[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{16,}|(?i:password|api[_-]?key|secret)\s*[:=]\s*['\"]?[A-Za-z0-9/+_-]{12,})")
 
@@ -397,6 +418,8 @@ def diff_review(d, rng, yes, dry, names=None):
     if len(text) > MAX: sys.exit(f"diff is {len(text)} chars, over the {MAX} limit; use --range on a smaller change")
     if dry: print(f"would send a {len(text)}-char diff of {d.name} to {', '.join(names or pick_names(load_conf(), None, None))}"); return 0
     if not yes: sys.exit("diff-review sends the diff to Anthropic, e-infra and OpenAI. Re-run with --yes (or --dry-run).")
+    names = names or pick_names(load_conf(), None, None)
+    log_send("diff-review", names, text)
     res = fanout(DQ + text, "reviewing diff", names)
     flags = {}
     for n, (status, out) in res.items():
@@ -484,6 +507,7 @@ def main():
     s = sub.add_parser("status"); s.add_argument("days", nargs="?", default="30")
     sub.add_parser("doctor")
     sub.add_parser("agents"); sub.add_parser("init")
+    lg = sub.add_parser("log"); lg.add_argument("n", nargs="?", type=int, default=20)
     for name in ("check", "review"):
         c = sub.add_parser(name); c.add_argument("path"); c.add_argument("--yes", action="store_true"); c.add_argument("--dry-run", action="store_true")
         if name == "review": c.add_argument("--agents"); c.add_argument("--group")
@@ -506,6 +530,7 @@ def main():
     if a.cmd == "trial": return trial(a.action, a.text, a.kind, a.agent, a.project, a.days)
     if a.cmd == "check": return check(a.path, a.yes, a.dry_run)
     if a.cmd == "agents": return agents_cmd()
+    if a.cmd == "log": return show_log(a.n)
     if a.cmd == "init": return init_cmd()
     if a.cmd == "review": return review(a.path, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group))
     if a.cmd == "ask": return ask(a.question, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group))
