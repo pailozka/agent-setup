@@ -4,6 +4,7 @@
   agent-setup doctor                         setup health: tools, key files, permission drift (read-only)
   agent-setup check PROJECT --yes            do all 3 agents load PROJECT's AGENTS.md? (sends its text out)
   agent-setup review FILE --yes              same file to Claude, Hermes, Codex; 3 critiques (sends it out)
+  agent-setup ask "QUESTION" --yes           put a decision question to all 3 agents; prints each answer (sends it out)
   agent-setup start [DIR] [--agent auto|claude|codex|hermes]
                                              start the main agent in DIR; auto = Claude, else Codex, else Hermes
 Add --dry-run to check, review or start to see what would run without sending anything.
@@ -96,6 +97,27 @@ def review(f, yes, dry):
     print("\nCompare by hand: where two agents agree, check first; where only one flags, verify against the file.")
     return 0
 
+# ---------- ask ----------
+AQ = ("You are advising on a decision. Do not use tools. Answer in at most 4 lines: your pick (one option), the main "
+      "reason, the main risk, and what you could not verify. Be blunt.\n\nQUESTION:\n")
+
+def ask(q, yes, dry):
+    if len(q) > MAX: sys.exit("question too long")
+    prompt = AQ + q
+    cmds = {"claude": ["claude", "-p", prompt, "--tools", ""],
+            "hermes": ["hermes", "chat", "--provider", "custom:einfra", "--model", "gpt-oss-120b", "--toolsets", "todo",
+                       "--ignore-rules", "--oneshot", "--quiet", "--max-turns", "2", "--run-budget", "35", "--in", "/tmp", "--query", prompt],
+            "codex": ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-C", "/tmp", prompt]}
+    if dry: print(f"would send {len(q)} chars to: {', '.join(cmds)}"); return 0
+    if not yes: sys.exit("ask sends the question to Anthropic, e-infra and OpenAI. No secrets in it. Re-run with --yes (or --dry-run).")
+    with ThreadPoolExecutor(3) as ex:
+        futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in cmds.items()}
+        for n, f in futs.items():
+            status, out = f.result()
+            body = out.strip().split("\n\nsession_id:")[0].strip()
+            print(f"\n=== {n} ===\n" + (f"({status})" if status != "ok" else (body[:900] or "(no output)")))
+    return 0
+
 # ---------- start ----------
 START_PROMPT = ("Start of a work session in this folder. First read ~/.claude/CLAUDE.md (my global rules: concise, "
     "diagnosis before prescription, one proposal at a time, never git commit) and the folder's AGENTS.md or CLAUDE.md, "
@@ -168,6 +190,7 @@ def main():
     sub.add_parser("doctor")
     for name in ("check", "review"):
         c = sub.add_parser(name); c.add_argument("path"); c.add_argument("--yes", action="store_true"); c.add_argument("--dry-run", action="store_true")
+    q = sub.add_parser("ask"); q.add_argument("question"); q.add_argument("--yes", action="store_true"); q.add_argument("--dry-run", action="store_true")
     t = sub.add_parser("start"); t.add_argument("dir", nargs="?", default=".")
     t.add_argument("--agent", choices=["auto", "claude", "codex", "hermes"], default="auto"); t.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
@@ -175,6 +198,7 @@ def main():
     if a.cmd == "doctor": return doctor()
     if a.cmd == "check": return check(a.path, a.yes, a.dry_run)
     if a.cmd == "review": return review(a.path, a.yes, a.dry_run)
+    if a.cmd == "ask": return ask(a.question, a.yes, a.dry_run)
     return start(a.dir, a.agent, a.dry_run)
 
 if __name__ == "__main__":
