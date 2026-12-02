@@ -28,6 +28,7 @@ Rules: every change reviewed by me; agents never commit or push; no automatic me
 | `verify FILE` | referenced paths exist? number paragraphs without a source? | no |
 | `trial log/report` | two-week trial counter in `~/.local/state/agent-setup/` | no |
 | `ask "Q" --yes` | decision question to the three agents | yes: the question |
+| `delegate DIR "task" --yes` | one agent works in a throwaway Git worktree; shows the diff; never merges or commits | yes: the task and the files the agent reads |
 | `start [DIR] [--agent auto\|claude\|codex\|hermes]` | start the main agent; auto = Claude, else Codex, else Hermes | no |
 
 `--dry-run` on `check`, `review` and `start` shows what would run. Needs `**bold**` rule phrases in `AGENTS.md` for `check`.

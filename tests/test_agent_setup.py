@@ -68,6 +68,57 @@ class Safety(unittest.TestCase):
         self.assertEqual(CLI.read_text().count('log_send("check"'), 1)
 
 
+class Repeat(unittest.TestCase):
+    def test_pick_extraction(self):
+        self.assertEqual(M.pick_of("**Pick: B**, then A if B fails.\nReason"), "B")
+        self.assertEqual(M.pick_of("Option A. Build it first"), "A")
+        self.assertTrue(M.pick_of("some free text answer").startswith("some free text"))
+        # real answers seen in a live run: all four chose A
+        for real in ("**A** \u2014 Tests capture existing behavior", "A (tests before refactoring).\nReason", "**Pick: A** (tests first)", "A: write characterization tests"):
+            self.assertEqual(M.pick_of(real), "A", real)
+        self.assertNotEqual(M.pick_of("A reasonable approach is to wait"), "A")   # the article is not an option
+
+    def test_ask_stability(self):
+        same = [{"a": ("ok", "Pick: A")}, {"a": ("ok", "**Pick:** A because")}]
+        diff = [{"a": ("ok", "Pick: A")}, {"a": ("ok", "Pick: B")}]
+        self.assertIn("same pick", M.stability_ask(same)[0]); self.assertIn("differ", M.stability_ask(diff)[0])
+
+    def test_review_stability(self):
+        r1 = {"a": ("ok", "high | foo.py:3 | bug\nlow | bar.py | style")}
+        r2 = {"a": ("ok", "high | foo.py:3 | bug")}
+        line = M.stability_review([r1, r2])[0]
+        self.assertIn("1 issue(s) in every run", line); self.assertIn("1 in only some runs", line)
+
+    def test_clamp_and_dry_run(self):
+        self.assertEqual((M.clamp(0), M.clamp(3), M.clamp(99)), (1, 3, 5))
+        with tempfile.TemporaryDirectory() as home:
+            r = subprocess.run([sys.executable, str(CLI), "ask", "x", "--dry-run", "--repeat", "3"], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**os.environ, "HOME": home})
+        self.assertIn("3 times each", r.stdout)
+
+
+class Delegate(unittest.TestCase):
+    def test_worktree_isolated_and_removable(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as repo:
+            M.HOME = Path(home); repo = Path(repo)
+            run = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, check=True, text=True)
+            run("init", "-q"); run("config", "user.email", "t@t"); run("config", "user.name", "t")
+            (repo / "f.txt").write_text("1"); run("add", "."); run("commit", "-q", "-m", "i")
+            wt, br = M.make_worktree(repo, "codex")
+            (wt / "f.txt").write_text("changed in worktree")
+            self.assertEqual((repo / "f.txt").read_text(), "1")          # the original is untouched
+            self.assertTrue(br.startswith("agent/codex-"))
+            run("worktree", "remove", "--force", str(wt)); run("branch", "-D", br)
+
+    def test_refuses_hermes_secret_and_no_yes(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = {**os.environ, "HOME": home}
+            for args in (["delegate", str(ROOT), "t", "--agent", "hermes", "--yes"],
+                         ["delegate", str(ROOT), "use key sk-" + "a" * 20, "--agent", "codex", "--yes"],
+                         ["delegate", str(ROOT), "t", "--agent", "codex"]):
+                r = subprocess.run([sys.executable, str(CLI), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+                self.assertNotEqual(r.returncode, 0, args)
+
+
 class Runtime(unittest.TestCase):
     def test_run_agent_never_raises(self):
         self.assertIn("timed out", M.run_agent(["sleep", "3"], 1)[0])

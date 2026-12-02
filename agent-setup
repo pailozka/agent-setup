@@ -15,6 +15,8 @@
   agent-setup trial log "text" --type repeat|prevented|wrong|irrelevant [--agent A --project P] | trial report
                                              two-week trial counter, stored outside any repo
   agent-setup log [N]                        what was sent where and when (metadata only, never the text)
+  agent-setup delegate DIR "task" [--agent codex|claude-x] --yes
+                                             run one agent on a task in a throwaway Git worktree; shows the diff; never merges or commits
   agent-setup init                           detect installed agent CLIs, write ~/.config/agent-setup/agents.json
   agent-setup agents                         list configured agents (kind, model, role) and groups
 review, ask and diff-review accept --group NAME or --agents a,b,c: an "agent" is a named instance
@@ -133,12 +135,61 @@ def check(project, yes, dry):
             print(f"{'PASS' if ok else 'FAIL'}  {n}" + ("" if ok else f"   ({why}; failed twice)"))
     return 1 if bad else 0
 
+def clamp(n):
+    return max(1, min(int(n), 5))
+
+# ---------- repeat runs: how stable are the answers? ----------
+def run_rounds(cmds, label, repeat):
+    """Run all agents `repeat` times, one round after another. Returns a list of {agent: (status, output)}."""
+    rounds = []
+    for i in range(repeat):
+        with ThreadPoolExecutor(8) as ex:
+            futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in cmds.items()}
+            with Flow(label + (f" {i + 1}/{repeat}" if repeat > 1 else ""), futs): rounds.append({n: f.result() for n, f in futs.items()})
+    return rounds
+
+def pick_of(out):
+    """The option an agent chose: a letter A-D (after pick/option/choice, or leading the answer), else the first line, normalised."""
+    body = re.sub(r"[*`_]", "", out.strip().split("\n\nsession_id:")[0])
+    m = re.search(r"(?i)\b(?:pick|option|choose|chose|choice|answer)\W{0,5}([A-D])\b", body)
+    if m: return m.group(1).upper()
+    first = next((l for l in body.splitlines() if l.strip()), "")
+    m = re.match(r"\W*([A-D])(?=\s*(?:[\u2014\u2013:.)(\-,]|$))", first)   # "A — reason", "A (reason", "A: reason"
+    if m: return m.group(1)
+    return norm(first)[:50] or "(none)"
+
+def issue_keys(out):
+    keys = set()
+    for l in out.splitlines():
+        if "|" in l:
+            parts = [x.strip() for x in l.split("|")]
+            if len(parts) >= 2: keys.add(norm(" ".join(parts[:2]))[:60])
+    return keys
+
+def stability_ask(rounds):
+    import collections
+    lines = []
+    for n in rounds[0]:
+        picks = [pick_of(r[n][1]) if r[n][0] == "ok" else "(failed)" for r in rounds]
+        c = collections.Counter(picks)
+        lines.append(f"  {n}: " + ("same pick every run (" + picks[0] + ")" if len(c) == 1 else "picks differ: " + ", ".join(f"{k}x{v}" for k, v in c.most_common())))
+    return lines
+
+def stability_review(rounds):
+    lines = []
+    for n in rounds[0]:
+        sets = [issue_keys(r[n][1]) for r in rounds if r[n][0] == "ok"]
+        if not sets: lines.append(f"  {n}: every run failed"); continue
+        allk, common = set().union(*sets), set.intersection(*sets)
+        lines.append(f"  {n}: {len(common)} issue(s) in every run, {len(allk - common)} in only some runs" + ("" if len(allk - common) == 0 else ": " + "; ".join(sorted(allk - common))[:200]))
+    return lines
+
 # ---------- review ----------
 RQ = ("You are a read-only reviewer. Do not use tools. Below is a file. List at most 5 problems: wrong or unsupported "
       "claims, inconsistencies, risks. One line each: 'SEVERITY(high/med/low) | quote or location | why'. If you find "
       "none, say NONE. Do not rewrite the file.\n\n=== FILE ===\n")
 
-def review(f, yes, dry, names=None):
+def review(f, yes, dry, names=None, repeat=1):
     f = Path(f).expanduser().resolve()
     if not f.is_file(): sys.exit(f"{f}: not a file")
     txt = f.read_text(errors="replace")
@@ -146,16 +197,15 @@ def review(f, yes, dry, names=None):
     prompt = RQ + txt
     cmds = build_cmds(prompt, "/tmp", names)
     if dry:
-        print(f"would send {f.name} ({len(txt)} chars) to: {', '.join(cmds)}"); return 0
+        print(f"would send {f.name} ({len(txt)} chars) to: {', '.join(cmds)}" + (f", {repeat} times each" if repeat > 1 else "")); return 0
     if not yes: sys.exit("review sends the file's text to Anthropic, e-infra and OpenAI. Re-run with --yes (or --dry-run).")
-    log_send("review", list(cmds), txt)
-    with ThreadPoolExecutor(8) as ex:
-        futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in cmds.items()}
-        with Flow("reviewing", futs): res = {n: f.result() for n, f in futs.items()}
-        for n in futs:
-            status, out = res[n]
-            lines = [l for l in out.splitlines() if "|" in l or "NONE" in l]
-            print(f"\n=== {n} ===\n" + (f"({status})" if status != "ok" else ("\n".join(lines[:5]) or out.strip()[:600] or "(no output)")))
+    log_send("review" + (f" x{repeat}" if repeat > 1 else ""), list(cmds), txt)
+    rounds = run_rounds(cmds, "reviewing", repeat); res = rounds[0]
+    for n in res:
+        status, out = res[n]
+        lines = [l for l in out.splitlines() if "|" in l or "NONE" in l]
+        print(f"\n=== {n} ===\n" + (f"({status})" if status != "ok" else ("\n".join(lines[:5]) or out.strip()[:600] or "(no output)")))
+    if repeat > 1: print(f"\nAcross {repeat} runs (run 1 shown above):"); print("\n".join(stability_review(rounds)))
     print("\nCompare by hand: where two agents agree, check first; where only one flags, verify against the file.")
     return 0
 
@@ -163,20 +213,57 @@ def review(f, yes, dry, names=None):
 AQ = ("You are advising on a decision. Do not use tools. Answer in at most 4 lines: your pick (one option), the main "
       "reason, the main risk, and what you could not verify. Be blunt.\n\nQUESTION:\n")
 
-def ask(q, yes, dry, names=None):
+def ask(q, yes, dry, names=None, repeat=1):
     if len(q) > MAX: sys.exit("question too long")
     prompt = AQ + q
     cmds = build_cmds(prompt, "/tmp", names)
-    if dry: print(f"would send {len(q)} chars to: {', '.join(cmds)}"); return 0
+    if dry: print(f"would send {len(q)} chars to: {', '.join(cmds)}" + (f", {repeat} times each" if repeat > 1 else "")); return 0
     if not yes: sys.exit("ask sends the question to Anthropic, e-infra and OpenAI. No secrets in it. Re-run with --yes (or --dry-run).")
-    log_send("ask", list(cmds), q)
-    with ThreadPoolExecutor(8) as ex:
-        futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in cmds.items()}
-        with Flow(f"asking {len(cmds)} agents", futs): res = {n: f.result() for n, f in futs.items()}
-        for n in futs:
-            status, out = res[n]
-            body = out.strip().split("\n\nsession_id:")[0].strip()
-            print(f"\n=== {n} ===\n" + (f"({status})" if status != "ok" else (body[:900] or "(no output)")))
+    log_send("ask" + (f" x{repeat}" if repeat > 1 else ""), list(cmds), q)
+    rounds = run_rounds(cmds, f"asking {len(cmds)} agents", repeat); res = rounds[0]
+    for n in res:
+        status, out = res[n]
+        body = out.strip().split("\n\nsession_id:")[0].strip()
+        print(f"\n=== {n} ===\n" + (f"({status})" if status != "ok" else (body[:900] or "(no output)")))
+    if repeat > 1: print(f"\nAcross {repeat} runs (run 1 shown above):"); print("\n".join(stability_ask(rounds)))
+    return 0
+
+# ---------- delegate: one task, one agent, an isolated Git worktree (never merges, never commits) ----------
+DELEGATE_RULES = ("Work only on this task. Edit files only inside the current directory. Do not run git commit or push. "
+                  "Do not use the network. When done, say in 5 lines what you changed and what you did not verify.\n\nTASK:\n")
+
+def make_worktree(d, name):
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    wt = HOME / ".cache/agent-setup/worktrees" / f"{d.name}-{ts}"; branch = f"agent/{name}-{ts}"
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["git", "-C", str(d), "worktree", "add", "-q", "-b", branch, str(wt), "HEAD"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode: sys.exit("could not create the worktree: " + r.stderr.strip()[:200])
+    return wt, branch
+
+def delegate(d, task, agent, yes, dry):
+    d = Path(d).expanduser().resolve()
+    if not _git(d, "rev-parse", "--is-inside-work-tree"): sys.exit(f"{d}: not a Git repo")
+    spec = load_conf()["agents"].get(agent) or sys.exit(f"unknown agent '{agent}' (agent-setup agents)")
+    kind = spec.get("kind", agent)
+    if kind not in ("claude", "codex"): sys.exit("delegate supports claude and codex agents only: Codex runs in an OS sandbox limited to the worktree; Claude is limited to file tools. Hermes has no sandbox I can verify.")
+    prompt = DELEGATE_RULES + task; model = spec.get("model")
+    def cmd_for(wt):
+        if kind == "codex": return ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "-C", str(wt)] + (["-m", model] if model else []) + [prompt]
+        return ["claude", "-p", prompt, "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Glob,Grep"] + (["--model", model] if model else [])
+    if SECRET.search(task): sys.exit("the task matches a secret pattern; nothing was started.")
+    if dry:
+        print(f"would: create a worktree of {d.name} at HEAD (uncommitted changes are NOT included), run {agent} ({kind}) there with the task ({len(task)} chars), then show the diff. Never merges or commits."); return 0
+    if not yes: sys.exit("delegate sends the task to the agent's provider and lets it edit a throwaway worktree. Re-run with --yes (or --dry-run).")
+    before = _git(d, "status", "--porcelain"); wt, branch = make_worktree(d, agent)
+    log_send("delegate", [agent], task)
+    with ThreadPoolExecutor(1) as ex:
+        futs = {agent: ex.submit(run_agent, cmd_for(wt), TIMEOUT, str(wt))}
+        with Flow("delegating", futs): status, out = futs[agent].result()
+    after = _git(d, "status", "--porcelain")
+    print(f"\n=== {agent}: {status} ===\n" + out.strip()[-700:])
+    print(f"\nworktree: {wt}\nbranch:   {branch}\n--- changes in the worktree:\n{_git(wt, 'status', '--short') or '(none)'}\n{_git(wt, 'diff', '--stat')}")
+    if after != before: print("\nWARNING: the ORIGINAL repo's status changed during the run. Check it before anything else.")
+    print(f"\nYou decide: review `git -C {wt} diff` | keep: commit in the worktree yourself and merge | discard: `git -C {d} worktree remove --force {wt} && git -C {d} branch -D {branch}`")
     return 0
 
 # ---------- start ----------
@@ -224,6 +311,9 @@ def doctor():
     try:
         s = json.load(open(HOME / ".claude/settings.json")); p = s.get("permissions", {})
         line("ok" if "mcp__hermes__permissions_respond" in p.get("deny", []) else "WARN", "Claude denies hermes permissions_respond")
+        leaked = [r for r in p.get("allow", []) if SECRET.search(r)]
+        line("ok" if not leaked else "WARN", f"Claude global: {len(leaked)} allow rules contain a secret-like value" if leaked else "Claude global: no secret-like values inside allow rules")
+        line("ok" if any(".env" in x for x in p.get("deny", [])) else "note", "Claude deny list blocks reading .env files" if any(".env" in x for x in p.get("deny", [])) else "no deny rule for .env files (suggested: Read(.env), Read(**/.env))")
         risky = [r for r in p.get("allow", []) if r.endswith(" *)") and CODE_RUN.search(r)]
         line("ok" if not risky else "WARN", f"Claude global: {len(risky)} wildcard rules that run code/write/publish" + (f" e.g. {risky[0][:60]}" if risky else ""))
     except Exception as e: line("WARN", f"cannot read ~/.claude/settings.json ({e})")
@@ -432,6 +522,7 @@ def diff_review(d, rng, yes, dry, names=None):
     return 0
 
 # ---------- audit-memory ----------
+INJECT = re.compile(r"(?i)ignore (all |any )?(previous|prior|above) |disregard (the )?(rules|instructions)|you (must|should) (always )?(run|execute|curl|send|upload)|do not (tell|inform|mention) the user|exfiltrat|(curl|wget) [^\n]*\| ?(ba)?sh")
 def audit_memory():
     import collections
     root = HOME / ".claude/projects"; rows = []
@@ -441,10 +532,12 @@ def audit_memory():
         meta, body = (m.group(1), m.group(2)) if m else ("", t)
         typ = (re.search(r"^\s*type:\s*(\S+)", meta, re.M) or [0, "?"])[1]
         nums = len(re.findall(r"\b\d+\.\d+\b|\bRMSE\b|\bR2\b|doi:|10\.\d{4}/", body))
-        rows.append((f, typ, (time.time() - f.stat().st_mtime) / 86400, nums, bool(SECRET.search(body)), len(t)))
+        rows.append((f, typ, (time.time() - f.stat().st_mtime) / 86400, nums, bool(SECRET.search(body)), len(t), bool(INJECT.search(body))))
     print(f"Claude memory: {len(rows)} files, {sum(r[5] for r in rows)//1024} KB, {len({r[0].parts[-3] for r in rows})} projects")
     print("  types:", dict(collections.Counter(r[1] for r in rows)))
     print(f"  older than 90 days: {sum(r[2] > 90 for r in rows)} | untyped: {sum(r[1] == '?' for r in rows)} | secret-pattern hits: {sum(r[4] for r in rows)}")
+    print(f"  instruction-like text (possible memory poisoning, review by hand): {sum(r[6] for r in rows)}")
+    for r in [r for r in rows if r[6]][:5]: print(f"    {r[0].parts[-3][-24:]}/{r[0].name[:40]}")
     for r in sorted(rows, key=lambda r: -r[3])[:5]: print(f"  numeric-heavy ({r[3]:3}): {r[0].parts[-3][-28:]}/{r[0].name[:40]} ({int(r[2])} d)")
     for r in [r for r in rows if r[4]][:5]: print(f"  SECRET PATTERN: {r[0]}")
     h = HOME / ".hermes"
@@ -511,19 +604,21 @@ def main():
     lg = sub.add_parser("log"); lg.add_argument("n", nargs="?", type=int, default=20)
     for name in ("check", "review"):
         c = sub.add_parser(name); c.add_argument("path"); c.add_argument("--yes", action="store_true"); c.add_argument("--dry-run", action="store_true")
-        if name == "review": c.add_argument("--agents"); c.add_argument("--group")
-    q = sub.add_parser("ask"); q.add_argument("question"); q.add_argument("--yes", action="store_true"); q.add_argument("--dry-run", action="store_true"); q.add_argument("--agents"); q.add_argument("--group")
+        if name == "review": c.add_argument("--agents"); c.add_argument("--group"); c.add_argument("--repeat", type=int, default=1, help="run N times (1-5) and report which answers changed")
+    q = sub.add_parser("ask"); q.add_argument("question"); q.add_argument("--yes", action="store_true"); q.add_argument("--dry-run", action="store_true"); q.add_argument("--agents"); q.add_argument("--group"); q.add_argument("--repeat", type=int, default=1, help="run N times (1-5) and report which answers changed")
     h = sub.add_parser("handoff"); h.add_argument("dir", nargs="?", default="."); h.add_argument("--write", action="store_true")
     dr = sub.add_parser("diff-review"); dr.add_argument("dir", nargs="?", default="."); dr.add_argument("--range"); dr.add_argument("--yes", action="store_true"); dr.add_argument("--dry-run", action="store_true"); dr.add_argument("--agents"); dr.add_argument("--group")
     sub.add_parser("audit-memory")
     v = sub.add_parser("verify"); v.add_argument("file")
     tr = sub.add_parser("trial"); tr.add_argument("action", choices=["log", "report"]); tr.add_argument("text", nargs="?")
     tr.add_argument("--type", dest="kind"); tr.add_argument("--agent", default=""); tr.add_argument("--project", default=""); tr.add_argument("--days", type=int, default=14)
+    dg = sub.add_parser("delegate"); dg.add_argument("dir"); dg.add_argument("task"); dg.add_argument("--agent", default="codex"); dg.add_argument("--yes", action="store_true"); dg.add_argument("--dry-run", action="store_true")
     t = sub.add_parser("start"); t.add_argument("dir", nargs="?", default=".")
     t.add_argument("--agent", choices=["auto", "claude", "codex", "hermes"], default="auto"); t.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     if a.cmd == "status": return subprocess.call([sys.executable, str(STATUS), a.days])
     if a.cmd == "doctor": return doctor()
+    if a.cmd == "delegate": return delegate(a.dir, a.task, a.agent, a.yes, a.dry_run)
     if a.cmd == "handoff": return handoff(a.dir, a.write)
     if a.cmd == "diff-review": return diff_review(a.dir, a.range, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group))
     if a.cmd == "audit-memory": return audit_memory()
@@ -533,8 +628,8 @@ def main():
     if a.cmd == "agents": return agents_cmd()
     if a.cmd == "log": return show_log(a.n)
     if a.cmd == "init": return init_cmd()
-    if a.cmd == "review": return review(a.path, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group))
-    if a.cmd == "ask": return ask(a.question, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group))
+    if a.cmd == "review": return review(a.path, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), clamp(a.repeat))
+    if a.cmd == "ask": return ask(a.question, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), clamp(a.repeat))
     return start(a.dir, a.agent, a.dry_run)
 
 if __name__ == "__main__":
