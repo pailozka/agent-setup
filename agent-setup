@@ -28,6 +28,74 @@ def run_agent(cmd, timeout, cwd=None):
         return f"failed to start: {e}", ""
     return ("ok" if r.returncode == 0 else f"exit {r.returncode}"), r.stdout
 
+
+# ---------- pixel animation (stderr, real terminals only) ----------
+import threading, time
+class Anim:
+    """Small walking pixel creature shown while agents work. Off when not a TTY, NO_COLOR, or AGENT_SETUP_NO_ANIM set."""
+    BODY = [" ▄████▄ ", " █▘██▝█ ", " ██████ "]
+    LEGS = [" ▐▌  ▐▌ ", "  ▐▌▐▌  "]
+    def __init__(self, label="working"):
+        force = os.environ.get("AGENT_SETUP_ANIM") == "force"
+        self.on = force or (sys.stderr.isatty() and not os.environ.get("NO_COLOR") and not os.environ.get("AGENT_SETUP_NO_ANIM"))
+        self.label, self.stop, self.t = label, threading.Event(), None
+    def frame(self, i, secs):
+        off = abs((i % 28) - 14)  # walk right and back
+        pad = " " * off
+        rows = [pad + r for r in self.BODY] + [pad + self.LEGS[i % 2]]
+        rows.append(f"{self.label} {secs}s")
+        return rows
+    def _run(self):
+        i, t0 = 0, time.time()
+        sys.stderr.write("\n" * 5)
+        while not self.stop.is_set():
+            rows = self.frame(i, int(time.time() - t0))
+            sys.stderr.write("\033[5A" + "".join(f"\033[2K\033[38;5;208m{r}\033[0m\n" if k < 4 else f"\033[2K{r}\n" for k, r in enumerate(rows)))
+            sys.stderr.flush(); i += 1; self.stop.wait(0.12)
+        sys.stderr.write("\033[5A\033[J"); sys.stderr.flush()
+    def __enter__(self):
+        if self.on: self.t = threading.Thread(target=self._run, daemon=True); self.t.start()
+        return self
+    def __exit__(self, *a):
+        if self.t: self.stop.set(); self.t.join()
+
+class Flow:
+    """Live flow diagram on stderr: a dot travels to each agent while it works, then ✔ and its time. Same off-switches as Anim."""
+    W = 14
+    def __init__(self, label, futs):
+        force = os.environ.get("AGENT_SETUP_ANIM") == "force"
+        self.on = force or (sys.stderr.isatty() and not os.environ.get("NO_COLOR") and not os.environ.get("AGENT_SETUP_NO_ANIM"))
+        self.label, self.futs, self.done, self.stop, self.t = label, futs, {}, threading.Event(), None
+        self.t0 = time.time()
+    def frame(self, tick):
+        now = time.time() - self.t0
+        for n, f in self.futs.items():
+            if f.done() and n not in self.done: self.done[n] = now
+        names = list(self.futs)
+        rows = [f" you ─► agent-setup  [{self.label}]  {int(now)}s"]
+        for k, n in enumerate(names):
+            br = "└" if k == len(names) - 1 else "├"
+            if n in self.done:
+                arrow, state = "━" * self.W + "►", f"\033[38;5;71m✔ {n.upper():7} {int(self.done[n])}s\033[0m"
+            else:
+                pos = (tick + k * 4) % self.W
+                arrow = "─" * pos + "\033[38;5;208m●\033[0m" + "─" * (self.W - 1 - pos) + "►"
+                state = f"{'⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[tick % 10]} {n.upper():7} {int(now)}s"
+            rows.append(f"                    {br}─{arrow} {state}")
+        return rows
+    def _run(self):
+        tick = 0; n = len(self.futs) + 1
+        sys.stderr.write("\n" * n)
+        while not self.stop.is_set():
+            sys.stderr.write(f"\033[{n}A" + "".join(f"\033[2K{r}\n" for r in self.frame(tick)))
+            sys.stderr.flush(); tick += 1; self.stop.wait(0.1)
+        sys.stderr.write(f"\033[{n}A\033[J"); sys.stderr.flush()
+    def __enter__(self):
+        if self.on: self.t = threading.Thread(target=self._run, daemon=True); self.t.start()
+        return self
+    def __exit__(self, *a):
+        if self.t: self.stop.set(); self.t.join()
+
 def norm(s): return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
 # ---------- check ----------
@@ -61,9 +129,10 @@ def check(project, yes, dry):
             r = judge(c)
             return r if r[0] else (judge(c) + (True,))[:3]
         futs = {n: ex.submit(attempt, c) for n, c in cmds.items()}
+        with Flow("checking rules", futs): res = {n: f.result() for n, f in futs.items()}
         bad = 0
-        for n, f in futs.items():
-            ok, status, out = f.result()
+        for n in futs:
+            ok, status, out = res[n]
             bad += not ok
             why = status if status != "ok" else "rule text not found; answer: " + repr(out.strip()[:90])
             print(f"{'PASS' if ok else 'FAIL'}  {n}" + ("" if ok else f"   ({why}; failed twice)"))
@@ -90,8 +159,9 @@ def review(f, yes, dry):
     if not yes: sys.exit("review sends the file's text to Anthropic, e-infra and OpenAI. Re-run with --yes (or --dry-run).")
     with ThreadPoolExecutor(3) as ex:
         futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in cmds.items()}
-        for n, fut in futs.items():
-            status, out = fut.result()
+        with Flow("reviewing", futs): res = {n: f.result() for n, f in futs.items()}
+        for n in futs:
+            status, out = res[n]
             lines = [l for l in out.splitlines() if "|" in l or "NONE" in l]
             print(f"\n=== {n} ===\n" + (f"({status})" if status != "ok" else ("\n".join(lines[:5]) or out.strip()[:600] or "(no output)")))
     print("\nCompare by hand: where two agents agree, check first; where only one flags, verify against the file.")
@@ -112,8 +182,9 @@ def ask(q, yes, dry):
     if not yes: sys.exit("ask sends the question to Anthropic, e-infra and OpenAI. No secrets in it. Re-run with --yes (or --dry-run).")
     with ThreadPoolExecutor(3) as ex:
         futs = {n: ex.submit(run_agent, c, TIMEOUT) for n, c in cmds.items()}
-        for n, f in futs.items():
-            status, out = f.result()
+        with Flow("asking 3 agents", futs): res = {n: f.result() for n, f in futs.items()}
+        for n in futs:
+            status, out = res[n]
             body = out.strip().split("\n\nsession_id:")[0].strip()
             print(f"\n=== {n} ===\n" + (f"({status})" if status != "ok" else (body[:900] or "(no output)")))
     return 0
