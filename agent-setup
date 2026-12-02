@@ -14,6 +14,7 @@
   agent-setup verify FILE                    do the paths in a report exist? which number paragraphs have no source?
   agent-setup trial log "text" --type repeat|prevented|wrong|irrelevant [--agent A --project P] | trial report
                                              two-week trial counter, stored outside any repo
+  (review and diff-review also take --verify: a different agent checks each flagged issue against the source)
   agent-setup log [N]                        what was sent where and when (metadata only, never the text)
   agent-setup delegate DIR "task" [--agent codex|claude-x] --yes
                                              run one agent on a task in a throwaway Git worktree; shows the diff; never merges or commits
@@ -184,12 +185,57 @@ def stability_review(rounds):
         lines.append(f"  {n}: {len(common)} issue(s) in every run, {len(allk - common)} in only some runs" + ("" if len(allk - common) == 0 else ": " + "; ".join(sorted(allk - common))[:200]))
     return lines
 
+# ---------- --verify: a different agent checks each flagged issue against the source ----------
+VQ = ("You are verifying ONE claimed problem against the source text below. Do not use tools. Answer on a single line, "
+      "exactly one of: 'CONFIRMED | <quote the exact lines that show it>', 'REFUTED | <quote the lines that contradict it>', "
+      "'UNCLEAR | <what is missing>'. Nothing else.\n\nCLAIM: ")
+
+def parse_verdict(out):
+    for l in out.splitlines():
+        m = re.match(r"\W*(CONFIRMED|REFUTED|UNCLEAR)\b\W*\|?\s*(.*)", l.strip(), re.I)
+        if m: return m.group(1).upper(), m.group(2).strip()[:160]
+    return "NO ANSWER", out.strip()[:80]
+
+def collect_issues(res, limit=6):
+    issues, seen = [], set()
+    for who, (status, out) in res.items():
+        if status != "ok": continue
+        for l in out.splitlines():
+            parts = [x.strip() for x in l.split("|")]
+            if len(parts) >= 3:
+                k = norm(" ".join(parts[:2]))[:60]
+                if k not in seen: seen.add(k); issues.append((who, l.strip()))
+    return issues[:limit]
+
+def verifier_for(who, names):
+    return names[(names.index(who) + 1) % len(names)]
+
+def verify_claims(res, source, names):
+    """One verifier per issue, never the agent that raised it. Prints a verdict table; the human decides."""
+    if len(names) < 2: print("\n--verify needs at least two agents in the group."); return
+    issues = collect_issues(res)
+    if not issues: print("\nNothing flagged, so nothing to verify."); return
+    conf = load_conf()
+    cmds = {f"v{i + 1} {verifier_for(w, names)}": agent_cmd(verifier_for(w, names), conf["agents"][verifier_for(w, names)], VQ + claim + "\n\n=== SOURCE ===\n" + source, "/tmp")
+            for i, (w, claim) in enumerate(issues)}
+    log_send("verify", sorted({verifier_for(w, names) for w, _ in issues}), source)
+    with ThreadPoolExecutor(8) as ex:
+        futs = {k: ex.submit(run_agent, c, TIMEOUT) for k, c in cmds.items()}
+        with Flow("verifying", futs): out = {k: f.result() for k, f in futs.items()}
+    counts = {}
+    print(f"\n=== verification ({len(issues)} issues, each checked by a different agent) ===")
+    for (who, claim), (k, (status, o)) in zip(issues, out.items()):
+        v, ev = parse_verdict(o) if status == "ok" else ("NO ANSWER", status)
+        counts[v] = counts.get(v, 0) + 1
+        print(f"[{v}] raised by {who}, checked by {k.split(' ', 1)[1]}\n    claim:    {claim[:150]}\n    evidence: {ev[:150]}")
+    print("\nsummary: " + ", ".join(f"{n} {k.lower()}" for k, n in counts.items()) + ". A verifier from the same model family shares blind spots; you decide.")
+
 # ---------- review ----------
 RQ = ("You are a read-only reviewer. Do not use tools. Below is a file. List at most 5 problems: wrong or unsupported "
       "claims, inconsistencies, risks. One line each: 'SEVERITY(high/med/low) | quote or location | why'. If you find "
       "none, say NONE. Do not rewrite the file.\n\n=== FILE ===\n")
 
-def review(f, yes, dry, names=None, repeat=1):
+def review(f, yes, dry, names=None, repeat=1, verify=False):
     f = Path(f).expanduser().resolve()
     if not f.is_file(): sys.exit(f"{f}: not a file")
     txt = f.read_text(errors="replace")
@@ -206,6 +252,7 @@ def review(f, yes, dry, names=None, repeat=1):
         lines = [l for l in out.splitlines() if "|" in l or "NONE" in l]
         print(f"\n=== {n} ===\n" + (f"({status})" if status != "ok" else ("\n".join(lines[:5]) or out.strip()[:600] or "(no output)")))
     if repeat > 1: print(f"\nAcross {repeat} runs (run 1 shown above):"); print("\n".join(stability_review(rounds)))
+    if verify: verify_claims(res, txt, list(cmds))
     print("\nCompare by hand: where two agents agree, check first; where only one flags, verify against the file.")
     return 0
 
@@ -362,9 +409,11 @@ def agent_cmd(name, spec, prompt, cwd):
         return ["hermes", "chat", "--provider", spec.get("provider", "custom:einfra"), "--model", model or "gpt-oss-120b",
                 "--toolsets", "todo", "--ignore-rules", "--oneshot", "--quiet", "--max-turns", "2", "--run-budget", "35",
                 "--in", cwd, "--query", p]
+    if kind == "dsh":   # DeepSeek Harness, headless profile: prints the final answer. Tools are NOT restricted by agent-setup.
+        return ["env", "-C", cwd, "dsh", "--profile", spec.get("profile", "headless"), p]
     if kind == "custom" and spec.get("cmd"):
         return [x.replace("{prompt}", p) for x in spec["cmd"]]
-    sys.exit(f"agent '{name}': unknown kind '{kind}' (use claude, codex, hermes or custom with a cmd list)")
+    sys.exit(f"agent '{name}': unknown kind '{kind}' (use claude, codex, hermes, dsh or custom with a cmd list)")
 
 def pick_names(conf, agents, group):
     if agents: names = [x.strip() for x in agents.split(",") if x.strip()]
@@ -384,8 +433,8 @@ def agents_cmd():
     conf = load_conf(); src = CONF if CONF.exists() else "built-in default (run `agent-setup init` to create a config)"
     print(f"config: {src}")
     for n, sp in conf["agents"].items():
-        kind = sp.get("kind", n); exe = {"claude": "claude", "codex": "codex", "hermes": "hermes"}.get(kind) or (sp.get("cmd") or [""])[0]
-        print(f"  {n:18} kind={kind:7} model={sp.get('model', '-'):14} role={'yes' if sp.get('role') else '-':3} cli={'found' if shutil.which(exe) else 'MISSING'}")
+        kind = sp.get("kind", n); exe = {"claude": "claude", "codex": "codex", "hermes": "hermes", "dsh": "dsh"}.get(kind) or (sp.get("cmd") or [""])[0]
+        print(f"  {n:18} kind={kind:7} model={sp.get('model', '-'):14} role={'yes' if sp.get('role') else '-':3} {'UNSANDBOXED ' if kind == 'dsh' else ''}cli={'found' if shutil.which(exe) else 'MISSING'}")
     for g, m in conf.get("groups", {}).items(): print(f"  group {g}: {', '.join(m)}")
     return 0
 
@@ -498,7 +547,7 @@ DQ = ("You are a read-only code reviewer. Do not use tools. Below is a git diff.
       "changes, missing tests, anything that looks unintended. One line each: 'SEVERITY(high/med/low) | file or hunk | why'. "
       "If none, say NONE.\n\n=== DIFF ===\n")
 
-def diff_review(d, rng, yes, dry, names=None):
+def diff_review(d, rng, yes, dry, names=None, verify=False):
     d = Path(d).expanduser().resolve()
     if not _git(d, "rev-parse", "--is-inside-work-tree"): sys.exit(f"{d}: not a Git repo")
     diff = _git(d, "diff", rng) if rng else _git(d, "diff", "HEAD")
@@ -517,6 +566,7 @@ def diff_review(d, rng, yes, dry, names=None):
         lines = [l for l in out.splitlines() if "|" in l]
         flags[n] = lines[:5]
         print(f"\n=== {n} ===\n" + (f"({status})" if status != "ok" else ("\n".join(lines[:5]) or (out.strip()[:300] or "(no output)"))))
+    if verify: verify_claims(res, text, names)
     hit = sorted(n for n, l in flags.items() if l)
     print(f"\nflagged something: {', '.join(hit) or 'nobody'}. Disagreement is the useful part: check items only one agent raised against the diff yourself.")
     return 0
@@ -604,10 +654,10 @@ def main():
     lg = sub.add_parser("log"); lg.add_argument("n", nargs="?", type=int, default=20)
     for name in ("check", "review"):
         c = sub.add_parser(name); c.add_argument("path"); c.add_argument("--yes", action="store_true"); c.add_argument("--dry-run", action="store_true")
-        if name == "review": c.add_argument("--agents"); c.add_argument("--group"); c.add_argument("--repeat", type=int, default=1, help="run N times (1-5) and report which answers changed")
+        if name == "review": c.add_argument("--agents"); c.add_argument("--group"); c.add_argument("--repeat", type=int, default=1, help="run N times (1-5) and report which answers changed"); c.add_argument("--verify", action="store_true", help="a different agent checks each flagged issue against the source")
     q = sub.add_parser("ask"); q.add_argument("question"); q.add_argument("--yes", action="store_true"); q.add_argument("--dry-run", action="store_true"); q.add_argument("--agents"); q.add_argument("--group"); q.add_argument("--repeat", type=int, default=1, help="run N times (1-5) and report which answers changed")
     h = sub.add_parser("handoff"); h.add_argument("dir", nargs="?", default="."); h.add_argument("--write", action="store_true")
-    dr = sub.add_parser("diff-review"); dr.add_argument("dir", nargs="?", default="."); dr.add_argument("--range"); dr.add_argument("--yes", action="store_true"); dr.add_argument("--dry-run", action="store_true"); dr.add_argument("--agents"); dr.add_argument("--group")
+    dr = sub.add_parser("diff-review"); dr.add_argument("dir", nargs="?", default="."); dr.add_argument("--range"); dr.add_argument("--yes", action="store_true"); dr.add_argument("--dry-run", action="store_true"); dr.add_argument("--agents"); dr.add_argument("--group"); dr.add_argument("--verify", action="store_true", help="a different agent checks each flagged issue against the diff")
     sub.add_parser("audit-memory")
     v = sub.add_parser("verify"); v.add_argument("file")
     tr = sub.add_parser("trial"); tr.add_argument("action", choices=["log", "report"]); tr.add_argument("text", nargs="?")
@@ -620,7 +670,7 @@ def main():
     if a.cmd == "doctor": return doctor()
     if a.cmd == "delegate": return delegate(a.dir, a.task, a.agent, a.yes, a.dry_run)
     if a.cmd == "handoff": return handoff(a.dir, a.write)
-    if a.cmd == "diff-review": return diff_review(a.dir, a.range, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group))
+    if a.cmd == "diff-review": return diff_review(a.dir, a.range, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), a.verify)
     if a.cmd == "audit-memory": return audit_memory()
     if a.cmd == "verify": return verify(a.file)
     if a.cmd == "trial": return trial(a.action, a.text, a.kind, a.agent, a.project, a.days)
@@ -628,7 +678,7 @@ def main():
     if a.cmd == "agents": return agents_cmd()
     if a.cmd == "log": return show_log(a.n)
     if a.cmd == "init": return init_cmd()
-    if a.cmd == "review": return review(a.path, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), clamp(a.repeat))
+    if a.cmd == "review": return review(a.path, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), clamp(a.repeat), a.verify)
     if a.cmd == "ask": return ask(a.question, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), clamp(a.repeat))
     return start(a.dir, a.agent, a.dry_run)
 

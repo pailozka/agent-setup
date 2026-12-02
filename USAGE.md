@@ -30,6 +30,7 @@ You commit yourself. Read the answers side by side: where only one agent raised 
 - `check PROJECT --yes` asks each agent to quote the first bold rules of the project's `AGENTS.md` without opening files. PASS means the rules were loaded, not that they are followed. One retry per agent.
 - `ask "QUESTION" --yes`, `review FILE --yes`, `diff-review [DIR] [--range A..B] --yes` send text to the agents in a group.
 - `delegate DIR "task" [--agent codex] --yes` runs one agent on a task in a throwaway Git worktree (HEAD only; your uncommitted changes are not copied), then shows the diff. Codex is limited by an OS sandbox to the worktree; Claude gets file tools only; Hermes is refused. It never merges or commits; the command to discard the worktree is printed.
+- `--verify` on `review` and `diff-review`: after the agents list issues, a different agent checks each one against the source and answers CONFIRMED, REFUTED or UNCLEAR with a quote. Needs two or more agents; one verifier per issue (max 6). A verifier of the same model family shares blind spots.
 - `--repeat N` (1-5) on `ask` and `review` runs everything N times and reports which picks or issues changed between runs.
 - `handoff`, `verify FILE` (do referenced paths exist? which paragraphs have several numbers and no source?), `audit-memory` are local and read-only (`handoff --write` writes one file).
 - `trial log "what happened" --type repeat|prevented|wrong|irrelevant [--agent A --project P]`, `trial report [--days N]` is a counter for judging whether the setup helps. Stored outside any repo.
@@ -38,7 +39,7 @@ You commit yourself. Read the answers side by side: where only one agent raised 
 
 ## Choosing agents
 `ask`, `review` and `diff-review` use the `default` group. Pick others with `--group NAME` or `--agents a,b,c`.
-Edit `~/.config/agent-setup/agents.json`: an agent is a name plus `kind` (`claude`, `codex`, `hermes`, `custom` with a `cmd` list using `{prompt}`), optional `model` and optional `role`. One Claude install can be three agents with different models and roles (the `claude-trio` group `init` creates). Instances of one model share blind spots, so for important decisions mix vendors: `--agents claude-opus-impl,codex,hermes`.
+Edit `~/.config/agent-setup/agents.json`: an agent is a name plus `kind` (`claude`, `codex`, `hermes`, `custom` with a `cmd` list using `{prompt}`), optional `model` and optional `role`. Kinds: `claude`, `codex`, `hermes`, `dsh` (DeepSeek Harness, headless profile; **not sandboxed by agent-setup**, so use it only on text you trust and keep it out of the default group), `custom`. One Claude install can be three agents with different models and roles (the `claude-trio` group `init` creates). Instances of one model share blind spots, so for important decisions mix vendors: `--agents claude-opus-impl,codex,hermes`.
 
 ## Safety rules built in
 - Nothing is sent without `--yes`; `--dry-run` shows what would run.

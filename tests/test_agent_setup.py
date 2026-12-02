@@ -119,6 +119,34 @@ class Delegate(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0, args)
 
 
+class Verify(unittest.TestCase):
+    def test_parse_verdict(self):
+        self.assertEqual(M.parse_verdict("CONFIRMED | return total / len(values)")[0], "CONFIRMED")
+        self.assertEqual(M.parse_verdict("**REFUTED** | max(lo, min(x, hi))")[0], "REFUTED")
+        self.assertEqual(M.parse_verdict("noise\nUNCLEAR | missing tests")[0], "UNCLEAR")
+        self.assertEqual(M.parse_verdict("I think it is fine")[0], "NO ANSWER")
+
+    def test_issues_deduped_and_limited(self):
+        res = {"a": ("ok", "high | f.py:1 | x\nhigh | f.py:1 | x again\n" + "\n".join(f"low | g.py:{i} | y" for i in range(10))),
+               "b": ("ok", "high | f.py:1 | same issue from b"), "c": ("timed out", "")}
+        issues = M.collect_issues(res)
+        self.assertEqual(len(issues), 6); self.assertEqual(sum("f.py:1" in l for _, l in issues), 1)
+
+    def test_verifier_is_never_the_author(self):
+        names = ["a", "b", "c"]
+        for w in names: self.assertNotEqual(M.verifier_for(w, names), w)
+
+    def test_single_agent_cannot_verify(self):
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): M.verify_claims({"a": ("ok", "high | f | x")}, "src", ["a"])
+        self.assertIn("at least two agents", buf.getvalue())
+
+    def test_dsh_kind_is_confined_to_a_folder(self):
+        c = M.agent_cmd("d", {"kind": "dsh"}, "Q", "/tmp")
+        self.assertEqual(c[:3], ["env", "-C", "/tmp"]); self.assertIn("headless", c)
+
+
 class Runtime(unittest.TestCase):
     def test_run_agent_never_raises(self):
         self.assertIn("timed out", M.run_agent(["sleep", "3"], 1)[0])
