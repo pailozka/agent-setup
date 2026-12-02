@@ -140,6 +140,12 @@ def clamp(n):
     return max(1, min(int(n), 5))
 
 # ---------- repeat runs: how stable are the answers? ----------
+def preview(payload, full=False):
+    """Show exactly what the agents will receive (wrapper prompt included), not just its size."""
+    n = len(payload)
+    body = payload if full or n <= 900 else payload[:600] + f"\n... [{n - 900} chars hidden; use --full] ...\n" + payload[-300:]
+    print(f"--- payload ({n} chars, sha {hashlib.sha256(payload.encode()).hexdigest()[:12]}) ---\n{body}\n--- end payload ---")
+
 def run_rounds(cmds, label, repeat):
     """Run all agents `repeat` times, one round after another. Returns a list of {agent: (status, output)}."""
     rounds = []
@@ -235,15 +241,16 @@ RQ = ("You are a read-only reviewer. Do not use tools. Below is a file. List at 
       "claims, inconsistencies, risks. One line each: 'SEVERITY(high/med/low) | quote or location | why'. If you find "
       "none, say NONE. Do not rewrite the file.\n\n=== FILE ===\n")
 
-def review(f, yes, dry, names=None, repeat=1, verify=False):
+def review(f, yes, dry, names=None, repeat=1, verify=False, full=False):
     f = Path(f).expanduser().resolve()
     if not f.is_file(): sys.exit(f"{f}: not a file")
     txt = f.read_text(errors="replace")
     if len(txt) > MAX: sys.exit(f"{f.name}: {len(txt)} chars, over the {MAX} limit")
     prompt = RQ + txt
+    if SECRET.search(txt): sys.exit(f"{f.name} matches a secret pattern; nothing was shown or sent. Remove it and retry.")
     cmds = build_cmds(prompt, "/tmp", names)
     if dry:
-        print(f"would send {f.name} ({len(txt)} chars) to: {', '.join(cmds)}" + (f", {repeat} times each" if repeat > 1 else "")); return 0
+        print(f"would send {f.name} ({len(txt)} chars) to: {', '.join(cmds)}" + (f", {repeat} times each" if repeat > 1 else "")); preview(prompt, full); (verify and print("with --verify the source text is sent again to the verifier agents, one call per flagged issue (max 6).")); return 0
     if not yes: sys.exit("review sends the file's text to Anthropic, e-infra and OpenAI. Re-run with --yes (or --dry-run).")
     log_send("review" + (f" x{repeat}" if repeat > 1 else ""), list(cmds), txt)
     rounds = run_rounds(cmds, "reviewing", repeat); res = rounds[0]
@@ -260,11 +267,12 @@ def review(f, yes, dry, names=None, repeat=1, verify=False):
 AQ = ("You are advising on a decision. Do not use tools. Answer in at most 4 lines: your pick (one option), the main "
       "reason, the main risk, and what you could not verify. Be blunt.\n\nQUESTION:\n")
 
-def ask(q, yes, dry, names=None, repeat=1):
+def ask(q, yes, dry, names=None, repeat=1, full=False):
     if len(q) > MAX: sys.exit("question too long")
     prompt = AQ + q
+    if SECRET.search(q): sys.exit("the question matches a secret pattern; nothing was shown or sent. Remove it and retry.")
     cmds = build_cmds(prompt, "/tmp", names)
-    if dry: print(f"would send {len(q)} chars to: {', '.join(cmds)}" + (f", {repeat} times each" if repeat > 1 else "")); return 0
+    if dry: print(f"would send {len(q)} chars to: {', '.join(cmds)}" + (f", {repeat} times each" if repeat > 1 else "")); preview(prompt, full); return 0
     if not yes: sys.exit("ask sends the question to Anthropic, e-infra and OpenAI. No secrets in it. Re-run with --yes (or --dry-run).")
     log_send("ask" + (f" x{repeat}" if repeat > 1 else ""), list(cmds), q)
     rounds = run_rounds(cmds, f"asking {len(cmds)} agents", repeat); res = rounds[0]
@@ -364,7 +372,7 @@ def doctor():
         risky = [r for r in p.get("allow", []) if r.endswith(" *)") and CODE_RUN.search(r)]
         line("ok" if not risky else "WARN", f"Claude global: {len(risky)} wildcard rules that run code/write/publish" + (f" e.g. {risky[0][:60]}" if risky else ""))
     except Exception as e: line("WARN", f"cannot read ~/.claude/settings.json ({e})")
-    for proj in sorted((HOME / "Desktop/ll").glob("*/.claude/settings*.json")):
+    for proj in sorted(f for root in paths()[0] for f in root.glob("*/.claude/settings*.json")):
         try:
             risky = [r for r in json.load(open(proj)).get("permissions", {}).get("allow", []) if r.endswith(" *)") and CODE_RUN.search(r)]
             if risky: line("WARN", f"{proj.parent.parent.name}/{proj.name}: {len(risky)} risky wildcard rules e.g. {risky[0][:55]}")
@@ -384,6 +392,7 @@ def doctor():
 
 # ---------- agent instances (config) ----------
 CONF = HOME / ".config/agent-setup/agents.json"
+DEFAULT_PATHS = {"project_roots": ["~/Desktop/ll", "~/Desktop/cesnet"], "vault_projects": "~/vaults/ll-pc/01 Projects"}
 DEFAULT_CONF = {
     "agents": {"claude": {"kind": "claude"},
                "hermes": {"kind": "hermes", "provider": "custom:einfra", "model": "gpt-oss-120b"},
@@ -391,6 +400,12 @@ DEFAULT_CONF = {
     "groups": {"default": ["claude", "hermes", "codex"]}}
 EXAMPLE_ROLES = {"skeptic": "You are a skeptical methodologist. Look for unsupported claims and hidden assumptions.",
                  "implementer": "You are a careful implementer. Look for bugs, edge cases and missing tests."}
+
+def paths():
+    """Project roots and the vault folder with project notes; override in the "paths" block of agents.json."""
+    given = load_conf().get("paths"); cfg = {**DEFAULT_PATHS, **(given if isinstance(given, dict) else {})}
+    roots = cfg["project_roots"]; roots = [roots] if isinstance(roots, str) else roots
+    return [Path(x).expanduser() for x in roots], Path(cfg["vault_projects"]).expanduser()
 
 def load_conf():
     try: return json.load(open(CONF))
@@ -441,7 +456,7 @@ def agents_cmd():
 def init_cmd():
     if CONF.exists(): print(f"{CONF} exists; not touched. Edit it, or delete it to start over."); return agents_cmd()
     have = {k: bool(shutil.which(k)) for k in ("claude", "codex", "hermes")}
-    conf = {"agents": {}, "groups": {}}
+    conf = {"agents": {}, "groups": {}, "paths": DEFAULT_PATHS}
     for k, ok in have.items():
         if ok: conf["agents"][k] = DEFAULT_CONF["agents"][k]
     conf["groups"]["default"] = list(conf["agents"])
@@ -479,7 +494,7 @@ def _git(d, *a):
     return r.stdout.strip() if r.returncode == 0 else ""
 
 def vault_note(d):
-    notes = HOME / "vaults/ll-pc/01 Projects"
+    notes = paths()[1]
     n = re.sub(r"[^a-z0-9]", "", d.name.lower())
     for p in sorted(notes.glob("*.md")):
         k = re.sub(r"[^a-z0-9]", "", p.stem.lower())
@@ -547,7 +562,7 @@ DQ = ("You are a read-only code reviewer. Do not use tools. Below is a git diff.
       "changes, missing tests, anything that looks unintended. One line each: 'SEVERITY(high/med/low) | file or hunk | why'. "
       "If none, say NONE.\n\n=== DIFF ===\n")
 
-def diff_review(d, rng, yes, dry, names=None, verify=False):
+def diff_review(d, rng, yes, dry, names=None, verify=False, full=False):
     d = Path(d).expanduser().resolve()
     if not _git(d, "rev-parse", "--is-inside-work-tree"): sys.exit(f"{d}: not a Git repo")
     diff = _git(d, "diff", rng) if rng else _git(d, "diff", "HEAD")
@@ -556,7 +571,7 @@ def diff_review(d, rng, yes, dry, names=None, verify=False):
     text = diff + ("\n\n(untracked files, content not shown: " + ", ".join(untracked[:20]) + ")" if untracked else "")
     if SECRET.search(text): sys.exit("the diff matches a secret pattern; nothing was sent. Remove it and retry.")
     if len(text) > MAX: sys.exit(f"diff is {len(text)} chars, over the {MAX} limit; use --range on a smaller change")
-    if dry: print(f"would send a {len(text)}-char diff of {d.name} to {', '.join(names or pick_names(load_conf(), None, None))}"); return 0
+    if dry: print(f"would send a {len(text)}-char diff of {d.name} to {', '.join(names or pick_names(load_conf(), None, None))}"); preview(DQ + text, full); (verify and print("with --verify the diff is sent again to the verifier agents, one call per flagged issue (max 6).")); return 0
     if not yes: sys.exit("diff-review sends the diff to Anthropic, e-infra and OpenAI. Re-run with --yes (or --dry-run).")
     names = names or pick_names(load_conf(), None, None)
     log_send("diff-review", names, text)
@@ -654,10 +669,10 @@ def main():
     lg = sub.add_parser("log"); lg.add_argument("n", nargs="?", type=int, default=20)
     for name in ("check", "review"):
         c = sub.add_parser(name); c.add_argument("path"); c.add_argument("--yes", action="store_true"); c.add_argument("--dry-run", action="store_true")
-        if name == "review": c.add_argument("--agents"); c.add_argument("--group"); c.add_argument("--repeat", type=int, default=1, help="run N times (1-5) and report which answers changed"); c.add_argument("--verify", action="store_true", help="a different agent checks each flagged issue against the source")
-    q = sub.add_parser("ask"); q.add_argument("question"); q.add_argument("--yes", action="store_true"); q.add_argument("--dry-run", action="store_true"); q.add_argument("--agents"); q.add_argument("--group"); q.add_argument("--repeat", type=int, default=1, help="run N times (1-5) and report which answers changed")
+        if name == "review": c.add_argument("--agents"); c.add_argument("--group"); c.add_argument("--repeat", type=int, default=1, help="run N times (1-5) and report which answers changed"); c.add_argument("--verify", action="store_true", help="a different agent checks each flagged issue against the source"); c.add_argument("--full", action="store_true", help="with --dry-run: show the whole payload")
+    q = sub.add_parser("ask"); q.add_argument("question"); q.add_argument("--yes", action="store_true"); q.add_argument("--dry-run", action="store_true"); q.add_argument("--full", action="store_true"); q.add_argument("--agents"); q.add_argument("--group"); q.add_argument("--repeat", type=int, default=1, help="run N times (1-5) and report which answers changed")
     h = sub.add_parser("handoff"); h.add_argument("dir", nargs="?", default="."); h.add_argument("--write", action="store_true")
-    dr = sub.add_parser("diff-review"); dr.add_argument("dir", nargs="?", default="."); dr.add_argument("--range"); dr.add_argument("--yes", action="store_true"); dr.add_argument("--dry-run", action="store_true"); dr.add_argument("--agents"); dr.add_argument("--group"); dr.add_argument("--verify", action="store_true", help="a different agent checks each flagged issue against the diff")
+    dr = sub.add_parser("diff-review"); dr.add_argument("dir", nargs="?", default="."); dr.add_argument("--range"); dr.add_argument("--yes", action="store_true"); dr.add_argument("--dry-run", action="store_true"); dr.add_argument("--agents"); dr.add_argument("--group"); dr.add_argument("--verify", action="store_true", help="a different agent checks each flagged issue against the diff"); dr.add_argument("--full", action="store_true")
     sub.add_parser("audit-memory")
     v = sub.add_parser("verify"); v.add_argument("file")
     tr = sub.add_parser("trial"); tr.add_argument("action", choices=["log", "report"]); tr.add_argument("text", nargs="?")
@@ -670,7 +685,7 @@ def main():
     if a.cmd == "doctor": return doctor()
     if a.cmd == "delegate": return delegate(a.dir, a.task, a.agent, a.yes, a.dry_run)
     if a.cmd == "handoff": return handoff(a.dir, a.write)
-    if a.cmd == "diff-review": return diff_review(a.dir, a.range, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), a.verify)
+    if a.cmd == "diff-review": return diff_review(a.dir, a.range, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), a.verify, a.full)
     if a.cmd == "audit-memory": return audit_memory()
     if a.cmd == "verify": return verify(a.file)
     if a.cmd == "trial": return trial(a.action, a.text, a.kind, a.agent, a.project, a.days)
@@ -678,8 +693,8 @@ def main():
     if a.cmd == "agents": return agents_cmd()
     if a.cmd == "log": return show_log(a.n)
     if a.cmd == "init": return init_cmd()
-    if a.cmd == "review": return review(a.path, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), clamp(a.repeat), a.verify)
-    if a.cmd == "ask": return ask(a.question, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), clamp(a.repeat))
+    if a.cmd == "review": return review(a.path, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), clamp(a.repeat), a.verify, a.full)
+    if a.cmd == "ask": return ask(a.question, a.yes, a.dry_run, pick_names(load_conf(), a.agents, a.group), clamp(a.repeat), a.full)
     return start(a.dir, a.agent, a.dry_run)
 
 if __name__ == "__main__":

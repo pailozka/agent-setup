@@ -4,8 +4,12 @@ import re, shlex, subprocess, sys, time
 from pathlib import Path
 
 DAYS = int(sys.argv[1]) if len(sys.argv) > 1 else 30
-ROOTS = [Path.home() / "Desktop" / "ll", Path.home() / "Desktop" / "cesnet"]
-NOTES = Path.home() / "vaults" / "ll-pc" / "01 Projects"
+import json
+try: _cfg = json.load(open(Path.home() / ".config/agent-setup/agents.json")).get("paths")
+except Exception: _cfg = None
+_cfg = _cfg if isinstance(_cfg, dict) else {}
+ROOTS = [Path(x).expanduser() for x in _cfg.get("project_roots", ["~/Desktop/ll", "~/Desktop/cesnet"])]
+NOTES = Path(_cfg.get("vault_projects", "~/vaults/ll-pc/01 Projects")).expanduser()
 
 def git(repo, *a):
     r = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True)

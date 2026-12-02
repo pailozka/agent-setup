@@ -30,12 +30,20 @@ You commit yourself. Read the answers side by side: where only one agent raised 
 - `check PROJECT --yes` asks each agent to quote the first bold rules of the project's `AGENTS.md` without opening files. PASS means the rules were loaded, not that they are followed. One retry per agent.
 - `ask "QUESTION" --yes`, `review FILE --yes`, `diff-review [DIR] [--range A..B] --yes` send text to the agents in a group.
 - `delegate DIR "task" [--agent codex] --yes` runs one agent on a task in a throwaway Git worktree (HEAD only; your uncommitted changes are not copied), then shows the diff. Codex is limited by an OS sandbox to the worktree; Claude gets file tools only; Hermes is refused. It never merges or commits; the command to discard the worktree is printed.
+- `--dry-run` on `ask`, `review` and `diff-review` prints the exact payload the agents would receive (wrapper prompt included; `--full` for all of it) and stops, so you see the text before sending. A secret-like value in the text stops the command before anything is shown or sent.
 - `--verify` on `review` and `diff-review`: after the agents list issues, a different agent checks each one against the source and answers CONFIRMED, REFUTED or UNCLEAR with a quote. Needs two or more agents; one verifier per issue (max 6). A verifier of the same model family shares blind spots.
 - `--repeat N` (1-5) on `ask` and `review` runs everything N times and reports which picks or issues changed between runs.
 - `handoff`, `verify FILE` (do referenced paths exist? which paragraphs have several numbers and no source?), `audit-memory` are local and read-only (`handoff --write` writes one file).
 - `trial log "what happened" --type repeat|prevented|wrong|irrelevant [--agent A --project P]`, `trial report [--days N]` is a counter for judging whether the setup helps. Stored outside any repo.
 - `log [N]` what was sent where and when (metadata only, never the text).
 - `start [DIR] [--agent auto|claude|codex|hermes]` auto probes Claude with one tiny request and falls back if it is out of usage.
+
+## Where your projects live
+`agents.json` has an optional `paths` block used by `status`, `doctor` and `handoff`:
+```json
+"paths": {"project_roots": ["~/Desktop/ll", "~/Desktop/cesnet"], "vault_projects": "~/vaults/ll-pc/01 Projects"}
+```
+Change `project_roots` to the folders that hold your repos, and `vault_projects` to the folder with your project notes. Missing or malformed values fall back to these defaults.
 
 ## Choosing agents
 `ask`, `review` and `diff-review` use the `default` group. Pick others with `--group NAME` or `--agents a,b,c`.

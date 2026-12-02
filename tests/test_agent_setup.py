@@ -147,6 +147,51 @@ class Verify(unittest.TestCase):
         self.assertEqual(c[:3], ["env", "-C", "/tmp"]); self.assertIn("headless", c)
 
 
+class Preview(unittest.TestCase):
+    def test_preview_truncates_and_full_shows_all(self):
+        import io, contextlib
+        big = "A" * 700 + "MIDDLE" + "B" * 1300
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): M.preview(big)
+        self.assertIn("hidden; use --full", buf.getvalue()); self.assertNotIn("MIDDLE", buf.getvalue())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): M.preview(big, full=True)
+        self.assertIn("MIDDLE", buf.getvalue())
+
+    def test_dry_run_shows_the_payload_with_wrapper(self):
+        with tempfile.TemporaryDirectory() as home:
+            r = subprocess.run([sys.executable, str(CLI), "ask", "WHICH OPTION", "--dry-run"], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**os.environ, "HOME": home})
+        self.assertIn("WHICH OPTION", r.stdout); self.assertIn("You are advising on a decision", r.stdout)
+
+
+class Paths(unittest.TestCase):
+    def test_defaults_and_override(self):
+        old = M.CONF
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                M.CONF = Path(d) / "agents.json"
+                roots, vault = M.paths(); self.assertTrue(str(roots[0]).endswith("Desktop/ll"))
+                M.CONF.write_text('{"agents": {}, "paths": {"project_roots": ["~/work"], "vault_projects": "~/notes/projects"}}')
+                roots, vault = M.paths()
+                self.assertEqual([r.name for r in roots], ["work"]); self.assertEqual(vault.name, "projects")
+                for odd in ('{"agents": {}, "paths": null}', '{"agents": {}, "paths": {"project_roots": "~/one"}}'):
+                    M.CONF.write_text(odd); roots, vault = M.paths(); self.assertTrue(roots)   # must not crash
+        finally:
+            M.CONF = old
+
+    def test_status_script_survives_null_paths(self):
+        with tempfile.TemporaryDirectory() as home:
+            cfg = Path(home) / ".config/agent-setup"; cfg.mkdir(parents=True); (cfg / "agents.json").write_text('{"paths": null}')
+            r = subprocess.run([sys.executable, str(ROOT / "tools/status.py"), "1"], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**os.environ, "HOME": home})
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_secret_in_question_or_file_stops_before_preview(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = {**os.environ, "HOME": home}; fake = "sk-" + "a" * 24
+            r = subprocess.run([sys.executable, str(CLI), "ask", "my key is " + fake, "--dry-run"], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+            self.assertNotEqual(r.returncode, 0); self.assertNotIn(fake, r.stdout + r.stderr)
+
+
 class Runtime(unittest.TestCase):
     def test_run_agent_never_raises(self):
         self.assertIn("timed out", M.run_agent(["sleep", "3"], 1)[0])
