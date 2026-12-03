@@ -20,6 +20,156 @@ class Commands(unittest.TestCase):
         names = M.pick_names(conf, "a,b", None)
         self.assertEqual(names, ["a", "b"])
 
+    def test_repeated_agent_name_is_refused(self):
+        with self.assertRaises(SystemExit): M.pick_names({"agents": {"a": {}}, "groups": {}}, "a,a", None)
+
+    def test_note_next_reads_open_actions_and_last_log_row(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "Note.md"
+            p.write_text("## Next actions\n- [ ] first thing\n- [x] done thing\n- [ ] second thing\n\n"
+                         "## Milestones / Log\n| 2026-01-01 | old row |\n| 2026-12-03 | newest row |\n")
+            nxt, last = M.note_next(p)
+            self.assertEqual(nxt, ["first thing", "second thing"])
+            self.assertIn("newest row", last)
+
+    def test_note_next_handles_no_note(self):
+        self.assertEqual(M.note_next(None), ([], ""))
+
+    def test_note_next_reads_a_numbered_list(self):
+        """The Virtual Lab note numbers its actions; checkbox-only matching reported none at all."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "N.md"
+            p.write_text("## ✅ Next actions\n1. find the model IDs\n2) renew Kerberos\n- plain bullet\n\n"
+                         "## \U0001f4cc Milestones / Log\n| 2026-12-03 | row |\n")
+            nxt, last = M.note_next(p)
+            self.assertEqual(nxt, ["find the model IDs", "renew Kerberos", "plain bullet"])
+            self.assertIn("row", last)
+
+    def test_note_next_ignores_a_prose_mention_and_keeps_a_last_line_with_no_newline(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "N.md"
+            p.write_text("Intro prose about Next actions in general.\n- decoy item\n\n"
+                         "## Next actions\n- [ ] the real one")      # no trailing newline
+            self.assertEqual(M.note_next(p)[0], ["the real one"])
+
+    def test_note_next_skips_done_items_and_stops_at_the_next_heading(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "N.md"
+            p.write_text("## Next actions\n- [ ] open one\n- [x] finished\n## Log\n- not an action\n")
+            self.assertEqual(M.note_next(p)[0], ["open one"])
+
+
+class VaultNote(unittest.TestCase):
+    """vault_note used to return None for sibling repos of one project, silently dropping the note."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.notes = Path(self.tmp.name) / "notes"; self.notes.mkdir()
+        for n in ("TmProt Predictor.md", "tmlit-mcp.md", "Virtual Lab (LL).md", "Shared Agent Skills.md"):
+            (self.notes / n).write_text("x\n")
+        self.repos = Path(self.tmp.name) / "repos"; self.repos.mkdir()
+        self._paths, self._conf = M.paths, M.load_conf
+        M.paths = lambda: ([self.repos], self.notes)
+        M.load_conf = lambda: {"agents": {}, "groups": {}}
+        self.addCleanup(lambda: (setattr(M, "paths", self._paths), setattr(M, "load_conf", self._conf)))
+
+    def repo(self, name):
+        p = self.repos / name; p.mkdir(exist_ok=True); return p
+
+    def test_sibling_repos_share_a_note_via_prefix(self):
+        for name in ("tmprot-manuscript-results", "tmprot-github-release", "tmprot-predictor"):
+            self.assertEqual(M.vault_note(self.repo(name)).name, "TmProt Predictor.md", name)
+
+    def test_exact_and_substring_still_win(self):
+        self.assertEqual(M.vault_note(self.repo("tmlit-mcp")).name, "tmlit-mcp.md")
+        self.assertEqual(M.vault_note(self.repo("virtual_lab")).name, "Virtual Lab (LL).md")
+
+    def test_unrelated_repo_matches_nothing(self):
+        self.assertIsNone(M.vault_note(self.repo("hpc_eff")))
+
+    def test_a_prefix_match_is_reported_as_a_guess(self):
+        note, how = M.match_note(self.repo("tmprot-manuscript-results"))
+        self.assertEqual(note.name, "TmProt Predictor.md"); self.assertIn("GUESS", how)
+
+    def test_an_exact_match_is_not_called_a_guess(self):
+        self.assertNotIn("GUESS", M.match_note(self.repo("tmlit-mcp"))[1])
+
+    def test_two_notes_tied_on_prefix_refuse_to_guess(self):
+        (self.notes / "tmprot Other Thing.md").write_text("x\n")   # ties with "TmProt Predictor.md" at 6
+        note, how = M.match_note(self.repo("tmprot-manuscript-results"))
+        self.assertIsNone(note); self.assertIn("ambiguous", how); self.assertIn("agents.json", how)
+
+    def test_explicit_map_overrides_matching(self):
+        M.load_conf = lambda: {"agents": {}, "groups": {}, "paths": {"notes": {"agent-setup": "Shared Agent Skills.md"}}}
+        self.assertEqual(M.vault_note(self.repo("agent-setup")).name, "Shared Agent Skills.md")
+
+    def test_explicit_map_to_a_missing_file_returns_none(self):
+        M.load_conf = lambda: {"agents": {}, "groups": {}, "paths": {"notes": {"agent-setup": "Nope.md"}}}
+        self.assertIsNone(M.vault_note(self.repo("agent-setup")))
+
+    def test_explicit_map_to_a_directory_is_refused_not_crashed(self):
+        """A folder passes exists(), then note_next's read_text raised IsADirectoryError."""
+        (self.notes / "Folder.md").mkdir()
+        M.load_conf = lambda: {"agents": {}, "groups": {}, "paths": {"notes": {"agent-setup": "Folder.md"}}}
+        note, how = M.match_note(self.repo("agent-setup"))
+        self.assertIsNone(note); self.assertIn("not a readable file", how)
+        self.assertEqual(M.note_next(note), ([], ""))
+
+
+class VerifyPaths(unittest.TestCase):
+    """verify searched only 3 folders up, so deep reports called existing files MISSING."""
+
+    def test_path_relative_to_repo_root_found_from_four_levels_deep(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            (root / "scripts").mkdir(parents=True)
+            (root / "scripts" / "build_report.py").write_text("x\n")
+            deep = root / "a" / "b" / "c" / "d"; deep.mkdir(parents=True)
+            rep = deep / "report.md"; rep.write_text("See `scripts/build_report.py` for the numbers.\n")
+            subprocess.run(["git", "init", "-q", str(root)], check=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(M.verify(str(rep)), 0)
+
+    def test_search_stops_at_the_repo_root(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "sub").mkdir()                          # above the root: must NOT count as found
+            (Path(d) / "sub" / "outside.txt").write_text("x\n")
+            root = Path(d) / "repo"; root.mkdir()
+            rep = root / "report.md"; rep.write_text("See `sub/outside.txt` for details.\n")
+            subprocess.run(["git", "init", "-q", str(root)], check=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(M.verify(str(rep)), 1)
+
+    def test_dotdot_cannot_escape_the_repo_root(self):
+        """Bounding the directories is not enough: '../' resolves out of the repo from any of them."""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "secrets.txt").write_text("x\n")      # outside the repo, but reachable via ../
+            root = Path(d) / "repo"; (root / "docs").mkdir(parents=True)
+            rep = root / "docs" / "report.md"; rep.write_text("See `../../secrets.txt` for details.\n")
+            subprocess.run(["git", "init", "-q", str(root)], check=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(M.verify(str(rep)), 1)          # MISSING, not a false PRESENT
+
+    def test_under_rejects_escapes_and_accepts_inside(self):
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d) / "repo"; (top / "a").mkdir(parents=True)
+            self.assertTrue(M.under(top / "a" / "f.py", top))
+            self.assertFalse(M.under(top / "a" / ".." / ".." / "f.py", top))
+
+    def test_under_keeps_a_symlink_that_lives_inside_the_repo(self):
+        """resolve() followed the link out of the repo and reported an existing file as MISSING."""
+        with tempfile.TemporaryDirectory() as d:
+            outside = Path(d) / "elsewhere"; outside.mkdir(); (outside / "real.py").write_text("x\n")
+            top = Path(d) / "repo"; top.mkdir()
+            link = top / "linked.py"; link.symlink_to(outside / "real.py")
+            self.assertTrue(M.under(link, top))
+
+    def test_explicitly_relative_path_is_not_searched_in_ancestors(self):
+        """`./missing.py` must mean the report's own folder, not any ancestor that happens to have it."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"; (root / "docs").mkdir(parents=True)
+            (root / "found.py").write_text("x\n")            # exists at the root, NOT next to the report
+            rep = root / "docs" / "report.md"; rep.write_text("See `./found.py` here.\n")
+            subprocess.run(["git", "init", "-q", str(root)], check=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(M.verify(str(rep)), 1)          # MISSING, because ./ means docs/
+
     def test_codex_is_read_only(self):
         c = M.agent_cmd("codex", {"kind": "codex"}, "Q", "/tmp")
         self.assertIn("read-only", c)

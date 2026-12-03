@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """agent-setup: read-only helper for the Claude / Hermes / Codex setup.
+  agent-setup                                where you are + the commands you probably want (prints only)
   agent-setup status [DAYS]                  repos, changed files, newest handoff, first open vault action
   agent-setup doctor                         setup health: tools, key files, permission drift (read-only)
   agent-setup check PROJECT --yes            do all 3 agents load PROJECT's AGENTS.md? (sends its text out)
@@ -24,7 +25,7 @@ review, ask and diff-review accept --group NAME or --agents a,b,c: an "agent" is
 (CLI kind + model + optional role text), so one CLI can be several agents, e.g. group claude-trio.
 Add --dry-run to check, review, ask, diff-review or start to see what would run without sending anything.
 """
-import argparse, hashlib, json, os, re, shutil, stat, subprocess, sys, threading, time
+import argparse, hashlib, json, os, re, shlex, shutil, stat, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -219,6 +220,10 @@ def verifier_for(who, names):
 def verify_claims(res, source, names):
     """One verifier per issue, never the agent that raised it. Prints a verdict table; the human decides."""
     if len(names) < 2: print("\n--verify needs at least two agents in the group."); return
+    # With exactly two, "a different agent" is just the other one: they check each other, which is
+    # a second opinion, not verification. Say so where the verdicts are read, not in the docs.
+    if len(names) == 2: print(f"\nNOTE: only two agents ({' and '.join(names)}), so each checks the other's findings."
+                              " That is a swap, not an independent check. Use three or more for verification to mean anything.")
     issues = collect_issues(res)
     if not issues: print("\nNothing flagged, so nothing to verify."); return
     conf = load_conf()
@@ -235,6 +240,8 @@ def verify_claims(res, source, names):
         counts[v] = counts.get(v, 0) + 1
         print(f"[{v}] raised by {who}, checked by {k.split(' ', 1)[1]}\n    claim:    {claim[:150]}\n    evidence: {ev[:150]}")
     print("\nsummary: " + ", ".join(f"{n} {k.lower()}" for k, n in counts.items()) + ". A verifier from the same model family shares blind spots; you decide.")
+    # A timed-out verifier leaves its claim unchecked. That must not read like a clean result.
+    if counts.get("NO ANSWER"): print(f"WARNING: {counts['NO ANSWER']} claim(s) came back with NO ANSWER, so nothing checked them. Re-run those or check them by hand.")
 
 # ---------- review ----------
 RQ = ("You are a read-only reviewer. Do not use tools. Below is a file. List at most 5 problems: wrong or unsupported "
@@ -436,6 +443,8 @@ def pick_names(conf, agents, group):
         if group not in conf.get("groups", {}): sys.exit(f"unknown group '{group}'; known: {', '.join(conf.get('groups', {}))}")
         names = conf["groups"][group]
     else: names = conf.get("groups", {}).get("default") or list(conf["agents"])
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup: sys.exit(f"agent(s) named twice: {', '.join(dup)}; for several runs of one model, add separate entries to agents.json (e.g. claude-b)")
     bad = [n for n in names if n not in conf["agents"]]
     if bad: sys.exit(f"unknown agent(s): {', '.join(bad)}; known: {', '.join(conf['agents'])}")
     return names
@@ -493,13 +502,114 @@ def _git(d, *a):
     r = subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     return r.stdout.strip() if r.returncode == 0 else ""
 
-def vault_note(d):
+def note_map():
+    """Optional explicit repo -> note map: "notes": {"repo-name": "Note.md"} inside the "paths" block."""
+    m = load_conf().get("paths", {}).get("notes", {})
+    return m if isinstance(m, dict) else {}
+
+def squash(s): return re.sub(r"[^a-z0-9]", "", s.lower())
+
+def under(p, top):
+    """Does p stay inside top after '..' is collapsed?
+
+    Lexical on purpose. resolve() follows symlinks, so a file that lives inside the repo but
+    points elsewhere was judged 'outside' and reported MISSING. What blocks an escape is the
+    written path, not where its target happens to live.
+    """
+    try: return Path(os.path.normpath(p)).is_relative_to(Path(os.path.normpath(top)))
+    except (OSError, ValueError): return False
+
+def match_note(d):
+    """(note, how) for a project. Explicit map, then exact name, then substring, then a shared prefix of >= 6.
+
+    The prefix step exists because sibling repos of one project (tmprot-predictor,
+    tmprot-manuscript-results, tmprot-github-release) share a note whose name contains
+    none of them, so substring matching alone silently returned nothing. A prefix is a
+    GUESS, so it is reported as one, and two notes tied on prefix length return nothing
+    rather than a silent coin flip: set "notes" in agents.json to settle it.
+    """
     notes = paths()[1]
-    n = re.sub(r"[^a-z0-9]", "", d.name.lower())
+    named = note_map().get(d.name)
+    if named:
+        p = notes / named
+        # is_file, not exists: a folder passes exists() and then crashes note_next's read_text.
+        return (p, "from the notes map in agents.json") if p.is_file() else (None, f"notes map points at {named}, which is not a readable file")
+    n = squash(d.name)
+    subs, pref = [], []
     for p in sorted(notes.glob("*.md")):
-        k = re.sub(r"[^a-z0-9]", "", p.stem.lower())
-        if k == n or (len(k) > 3 and (n in k or k in n)): return p
-    return None
+        k = squash(p.stem)
+        if k == n: return p, "exact name"
+        if len(k) > 3 and (n in k or k in n): subs.append(p)
+        else:
+            i = len(os.path.commonprefix([n, k]))
+            if i >= 6: pref.append((i, p))
+    if subs: return subs[0], "name contained in the other"
+    if not pref: return None, "no note matched"
+    best = max(i for i, _ in pref)
+    tied = [p for i, p in pref if i == best]
+    if len(tied) > 1:
+        return None, "ambiguous: " + ", ".join(p.name for p in tied[:3]) + f' — set "notes": {{"{d.name}": "..."}} in agents.json'
+    return tied[0], f"GUESS: first {best} characters match"
+
+def vault_note(d): return match_note(d)[0]
+
+ITEM = re.compile(r"\s*(?:[-*+]\s*\[ \]|[-*+]|\d+[.)])\s+(\S.*)")   # "- [ ] x", "- x", "* x", "1. x", "2) x"
+DONE = re.compile(r"\s*[-*+]\s*\[[xX]\]")
+
+def note_next(note):
+    """Open Next actions and the latest log row of a vault note. ([], "") when there is none.
+
+    Numbered lists count: the Virtual Lab note writes "1. ..." rather than "- [ ] ...", and
+    matching only checkboxes reported that project as having NO open actions at all.
+    """
+    if not note or not note.is_file(): return [], ""
+    txt = note.read_text(errors="replace")
+    if not txt.endswith("\n"): txt += "\n"        # a last line without a newline was dropped
+    # Anchor on the HEADING: a prose mention of "next actions" earlier in the note used to win.
+    m = re.search(r"^#+ .*Next actions.*\n((?:.*\n)*?)(?=\n#+ |\Z)", txt, re.M) \
+        or re.search(r"Next actions.*?\n((?:.*\n)*?)(?=\n#+ |\Z)", txt)
+    nxt = []
+    for l in (m.group(1) if m else "").splitlines():
+        if l.startswith("#"): break               # a swallowed heading ends the section
+        if DONE.match(l): continue                # "- [x]" is finished
+        it = ITEM.match(l)
+        if it: nxt.append(it.group(1).strip()[:140])
+    rows = [l for l in txt.splitlines() if re.match(r"\| 20\d\d-\d\d-\d\d \|", l)]
+    return nxt[:6], (rows[-1][:240] if rows else "")
+
+def here(d="."):
+    """Bare `agent-setup`: where you are and the commands you probably want. Prints only; sends and changes nothing."""
+    d = Path(d).expanduser().resolve()
+    top = _git(d, "rev-parse", "--show-toplevel")
+    if not top:
+        print(f"{d} is not a git project, so showing all of them instead:\n")
+        return subprocess.call([sys.executable, str(STATUS), "30"])
+    d = Path(top)
+    # --no-optional-locks: a plain `git status` refreshes and WRITES .git/index, which would make
+    # the "nothing was changed" line below false.
+    changed = _git(d, "--no-optional-locks", "status", "--short").splitlines()
+    hdir = d / ".claude/handoffs"
+    hs = sorted(hdir.glob("*.md"), key=lambda p: p.stat().st_mtime) if hdir.exists() else []
+    note, how = match_note(d)
+    nxt, _ = note_next(note)
+    br = _git(d, "branch", "--show-current") or f"{_git(d, 'rev-parse', '--short', 'HEAD')} detached"
+    print(f"{d.name}  [{br}]  {len(changed)} changed")
+    print(f"  handoff: {hs[-1].name} ({int((time.time() - hs[-1].stat().st_mtime) / 3600)} h old)" if hs else "  handoff: none")
+    print(f"  note:    {note.name if note else 'none'}  ({how})")
+    if nxt: print(f"  next:    {nxt[0]}")
+    print("\nprobably want:")
+    q = shlex.quote(str(d))          # these lines get pasted into a shell
+    print(f"  agent-setup start {q}")
+    head = bool(_git(d, "rev-parse", "--verify", "-q", "HEAD"))   # `git diff HEAD` exits 128 before the first commit
+    # --no-ext-diff/--no-textconv: a configured external diff driver or textconv filter is a
+    # command, and running one here would break the prints-only guarantee below.
+    n = len(_git(d, "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv", "HEAD")) if head else 0
+    if n: print(f"  agent-setup diff-review {q} --yes" + (f"   # {n} chars: over the {MAX} limit, split it by path" if n > MAX else ""))
+    elif changed: print("  (no diff-review: " + ("no commit yet, so there is nothing to diff against" if not head
+                                                 else "the changed files are untracked, so they are not in `git diff HEAD`") + ")")
+    print('  agent-setup ask "QUESTION" --yes')
+    print("\nThis command only prints. Nothing was sent and nothing was changed.")
+    return 0
 
 def fanout(prompt, label, names=None):
     with ThreadPoolExecutor(8) as ex:
@@ -526,13 +636,7 @@ def handoff(d, write):
             except OSError: pass
         lc = _git(d, "log", "-1", "--format=%ct")
         if lc and int(lc) > t: stale.append("(a commit is newer than the handoff)")
-    note = vault_note(d); nxt, last = [], ""
-    if note:
-        txt = note.read_text(errors="replace")
-        m = re.search(r"Next actions.*?\n((?:.*\n)*?)(?=\n## |\Z)", txt)
-        nxt = [re.sub(r"\s*- \[ \]\s*", "", l)[:140] for l in (m.group(1) if m else "").splitlines() if re.match(r"\s*- \[ \]", l)][:6]
-        rows = [l for l in txt.splitlines() if re.match(r"\| 20\d\d-\d\d-\d\d \|", l)]
-        last = rows[-1][:240] if rows else ""
+    note, how = match_note(d); nxt, last = note_next(note)
     now = time.strftime("%Y-%m-%d %H:%M")
     out = [f"# Handoff draft: {d.name}", "",
            f"- Drafted by agent-setup on {now}. **Fill the TODO sections, then review before relying on it.**",
@@ -545,7 +649,10 @@ def handoff(d, write):
         out.append(f"- Newest: `{hs[-1].name}` ({age} h old)")
         out.append("- **STALE:** these changed after it: " + ", ".join(f"`{x}`" for x in stale[:6]) if stale else "- Looks current (nothing changed after it).")
     else: out.append("- None found.")
-    out += ["", "## From the vault note" + (f" (`{note.name}`)" if note else " (no note matched)")]
+    out += ["", "## From the vault note" + (f" (`{note.name}`, matched {how})" if note else f" ({how})")]
+    # A prefix match is a guess, so the handoff has to say so: without it, another project's
+    # next actions can land here and a fresh agent has no way to tell.
+    if note and how.startswith("GUESS"): out.append(f"- **CHECK THIS NOTE IS THE RIGHT ONE** ({how}). Set `\"notes\": {{\"{d.name}\": \"...\"}}` in agents.json to pin it.")
     out += [f"- Open: {a}" for a in nxt] or ["- (no open next actions found)"]
     if last: out.append(f"- Latest log row: {last}")
     out += ["", "## Decisions made (TODO)", "", "## Pending work, in order (TODO)", "", "## Blockers and open questions (TODO)", "",
@@ -622,17 +729,36 @@ def verify(f):
     f = Path(f).expanduser().resolve()
     if not f.is_file(): sys.exit(f"{f}: not a file")
     txt = f.read_text(errors="replace"); base = f.parent
+    root = _git(base, "rev-parse", "--show-toplevel")
     paths = sorted(set(re.findall(r"`((?:~|\.{0,2}/|[\w-]+/)[\w./~ -]*\.[A-Za-z0-9]{1,6})`", txt)))
     missing = []
     for p in paths:
         q = Path(p.replace("~", str(HOME))) if p.startswith(("~", "/")) else None
-        cands = [q] if q else [base / p] + [x / p for x in list(base.parents)[:3]]
+        # A report nested deeper than 3 folders cites paths relative to the repo root, and searching only
+        # base.parents[:3] called those MISSING when they existed. Search up to the root and stop there:
+        # going all the way to / would match unrelated files and turn this into a false PRESENT instead.
+        # "./x" and "../x" are explicitly relative to the report, so trying them against ancestors
+        # too would call a broken reference PRESENT because some ancestor happens to hold that name.
+        rel = p.startswith(("./", "../"))
+        if q: cands = [q]
+        elif root and base.is_relative_to(Path(root).resolve()):
+            top = Path(root).resolve()
+            if rel: cands = [base / p]
+            else:
+                cands, cur = [], base
+                while True:                   # base, then each ancestor, stopping AT the root
+                    cands.append(cur / p)
+                    if cur == top or cur == cur.parent: break
+                    cur = cur.parent
+            # Bounding the DIRECTORIES is not enough: "../../x.py" leaves the repo from any of them.
+            cands = [c for c in cands if under(c, top)]
+        elif rel: cands = [base / p]
+        else: cands = [base / p] + [x / p for x in list(base.parents)[:3]]
         if not any(c.exists() for c in cands): missing.append(p)
     flagged = []
     for para in re.split(r"\n\s*\n", txt):
         if len(re.findall(r"\b\d+\.\d+\b|\b\d+(?:\.\d+)?\s?%|p\s*[<=]\s*0", para)) >= 2 and not re.search(r"`[^`]*[./][^`]*`|doi|10\.\d{4}/|https?://|\[[0-9, ]+\]|Table|Fig", para, re.I):
             flagged.append(re.sub(r"\s+", " ", para)[:90])
-    root = _git(base, "rev-parse", "--show-toplevel")
     print(f"{f.name}: {len(paths)} referenced paths, {len(missing)} missing; {len(flagged)} paragraphs with several numbers but no source")
     print(f"revision: {_git(base, 'rev-parse', '--short', 'HEAD') or 'not in Git'}" + (f" (uncommitted changes in repo: {len(_git(base, 'status', '--short').splitlines())})" if root else ""))
     for m in missing[:10]: print(f"  MISSING path: {m}")
@@ -662,7 +788,7 @@ def trial(action, text, kind, agent, project, days):
 
 def main():
     ap = argparse.ArgumentParser(prog="agent-setup", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
     s = sub.add_parser("status"); s.add_argument("days", nargs="?", default="30")
     sub.add_parser("doctor")
     sub.add_parser("agents"); sub.add_parser("init")
@@ -681,6 +807,7 @@ def main():
     t = sub.add_parser("start"); t.add_argument("dir", nargs="?", default=".")
     t.add_argument("--agent", choices=["auto", "claude", "codex", "hermes"], default="auto"); t.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    if a.cmd is None: return here(".")
     if a.cmd == "status": return subprocess.call([sys.executable, str(STATUS), a.days])
     if a.cmd == "doctor": return doctor()
     if a.cmd == "delegate": return delegate(a.dir, a.task, a.agent, a.yes, a.dry_run)

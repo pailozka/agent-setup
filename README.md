@@ -18,6 +18,7 @@ Rules: every change reviewed by me; agents never commit or push; no automatic me
 ## Tool: `agent-setup` (on PATH via `~/.local/bin`)
 | Command | What it does | Sends data out? |
 |---|---|---|
+| *(no command)* | where you are: branch, changes, newest handoff, vault note, first open action, then the commands you probably want | no |
 | `status [DAYS]` | repos, changed files, newest handoff, first open vault action | no |
 | `doctor` | setup health: tools, key files, permission drift in every project | no |
 | `check PROJECT --yes` | do Claude, Hermes and Codex load PROJECT's `AGENTS.md`? (asks each to quote its first bold rules; one retry) | yes: the project's rules |
@@ -33,7 +34,11 @@ Rules: every change reviewed by me; agents never commit or push; no automatic me
 
 `--dry-run` on `check`, `review` and `start` shows what would run. Needs `**bold**` rule phrases in `AGENTS.md` for `check`.
 
-Limits: the interactive screens of `start` for Codex and Hermes are untested; Claude's real "usage out" message is a guess (pattern in `LIMIT`); `check` proves the rules were loaded, not that they are followed.
+Codex answers inside a read-only OS sandbox, which blocks writes but NOT reads: it can open other files on this machine
+and send what it reads to OpenAI (Claude runs with no tools, Hermes with one toolset). The "sends data out" column is
+therefore a lower bound for every command that uses Codex, and its real reach is untested.
+
+Limits: Claude's real "usage out" message is a guess (pattern in `LIMIT`); `check` proves the rules were loaded, not that they are followed.
 
 ## Repo layout
 | Path | What |
@@ -61,4 +66,4 @@ agreement is weaker evidence than agreement between different vendors; the tool 
 
 ## Trust: send log and tests
 - Every command that sends text out prints `sending N chars (sha …) to: agents` and appends a metadata line (time, command, agents, size, hash; never the text) to `~/.local/state/agent-setup/sent.log`. Read it with `agent-setup log [N]`. It records attempts, not deliveries, and the hash covers the raw input, not the wrapper prompt.
-- `python3 -m unittest discover -s tests` runs 16 offline tests (no agent CLI is called; HOME is isolated for the safety tests).
+- `python3 -m unittest discover -s tests` runs the offline tests (no agent CLI is called; HOME is isolated for the safety tests).
