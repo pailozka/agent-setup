@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-setup"
+version = "0.2.0"
+description = "Local cross-vendor review, claim verification, and memory/config auditing CLI for coding agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+agent-setup = "agent_setup.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["agent_setup*"]

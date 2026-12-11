@@ -1,6 +1,6 @@
 # agent-setup: how to use it
 
-A command-line helper for auditing agent memory and comparing answers from Claude Code, Codex, and Hermes.
+A command-line helper for auditing agent memory and comparing answers from Claude Code, Codex, Hermes, and Antigravity (`agy`).
 Commands that invoke agents require `--yes`.
 
 ## First time
@@ -17,13 +17,14 @@ A found CLI is not proof it works. Test with `agent-setup ask "hello" --dry-run`
 | Doubt | `agent-setup ask "Option A or B? ..." --yes` | Each agent's pick, reason, risk and what it could not verify |
 | Before committing | `agent-setup diff-review . --verify --yes` | Findings grouped by location, verifier evidence, and review coverage |
 | Check a text | `agent-setup review FILE --yes` | Up to 5 problems per agent |
+| Check a file against a goal | `agent-setup review login.py --focus "Check Telegram signature validation and token logging" --yes` | Review the source against a specific goal. The goal and file share the size limit and secret screening. |
 | Friday | `agent-setup doctor` and `agent-setup audit-memory` | Permission drift; instruction-like text and secrets in stored agent memory |
 
 You commit yourself. Read the answers side by side: where only one agent raised something, check it against the code or data.
 
 ## Commands
-- `doctor` tools on PATH, kube file permissions, deny rule for Hermes approvals, risky wildcard rules in every project's settings, Codex git/curl rules, Hermes memory settings.
-- `check PROJECT --yes` asks each agent to quote the first bold rules of the project's `AGENTS.md` without opening files. PASS means the rules were loaded, not that they are followed. One retry per agent.
+- `doctor` checks installed CLIs (`claude`, `codex`, `hermes`, `agy`) and audits configs that exist on your machine (Claude allow/deny rules, Codex rules, Hermes memory settings, Antigravity global rules and CLI settings, kube file permissions).
+- `check PROJECT [--agents a,b | --group NAME] --yes` asks selected agents to quote the first bold rules of the project's `AGENTS.md` without opening files. PASS means the rules were loaded, not that they are followed. One retry per agent.
 - `ask "QUESTION" --yes`, `review FILE --yes`, `diff-review [DIR] [--range A..B] --yes` send text to the agents in a group.
 - `diff-review` shows who raised each claim and lists reviewer failures under Coverage. Use `--verbose` to see each reviewer's full response. Use `--include-untracked` on a working-tree review to include new, non-ignored UTF-8 text files. Check Coverage for any files skipped.
 - `delegate DIR "task" [--agent codex] --yes` runs one agent on a task in a throwaway Git worktree (HEAD only; your uncommitted changes are not copied), then shows the diff. Codex's OS sandbox stops it WRITING outside the worktree, but not reading elsewhere on the machine; Claude gets file tools only; Hermes is refused. It never merges or commits; the command to discard the worktree is printed.
@@ -35,24 +36,24 @@ You commit yourself. Read the answers side by side: where only one agent raised 
 - `log [N]` what was sent where and when (metadata only, never the text).
 
 ## Where your projects live
-`agents.json` has an optional `paths` block used by `doctor`:
+`agents.json` has an optional `paths` block used by `doctor` to scan project-level `.claude/settings*.json` files (defaults to `[]`, plus the current directory if it has `.claude/`):
 ```json
-"paths": {"project_roots": ["~/Desktop/ll", "~/Desktop/cesnet"]}
+"paths": {"project_roots": ["~/projects", "~/work"]}
 ```
-Change `project_roots` to the folders that hold your repos. Missing or malformed values fall back to the default.
+Change `project_roots` to the folders that hold your repos. Missing or malformed values fall back to `[]`.
 
 
 ## Choosing agents
-`ask`, `review` and `diff-review` use the `default` group. Pick others with `--group NAME` or `--agents a,b,c`.
-Edit `~/.config/agent-setup/agents.json`: an agent is a name plus `kind` (`claude`, `codex`, `hermes`, `custom` with a `cmd` list using `{prompt}`), optional `model` and optional `role`. Kinds: `claude`, `codex`, `hermes`, `dsh` (DeepSeek Harness, headless profile; **not sandboxed by agent-setup**, so use it only on text you trust and keep it out of the default group), `custom`. One Claude install can be three agents with different models and roles (the `claude-trio` group `init` creates). Instances of one model share blind spots, so for important decisions mix vendors: `--agents claude-opus-impl,codex,hermes`.
+`ask`, `review`, `diff-review` and `check` use the `default` group. Pick others with `--group NAME` or `--agents a,b,c`.
+Edit `~/.config/agent-setup/agents.json`: an agent is a name plus `kind` (`claude`, `codex`, `hermes`, `agy`, `dsh`, or `custom` with a `cmd` list using `{prompt}`), optional `model`, optional `model_family`, and optional `role`. `dsh` (DeepSeek Harness, headless profile) is **not sandboxed by agent-setup**, so use it only on text you trust and keep it out of the default group. One Claude install can be three agents with different models and roles (the `claude-trio` group `init` creates). Instances of one model share blind spots, so for important decisions mix vendors: `--agents claude-opus-impl,codex,hermes,agy`.
 
 ## Safety rules built in
 - Commands that invoke agents require `--yes`. Use `--dry-run` to preview supported commands.
 - **What the preview does not cover.** `--dry-run` shows the text this tool hands over, not what an agent opens by
-  itself afterwards. Claude runs with no tools at all (`--tools ""`) and Hermes with one toolset, but Codex only gets a
-  read-only OS sandbox: that blocks writes, NOT reads, so it can open other files on this machine and send what it
-  reads to OpenAI. "Do not use tools" in the prompt is a request, not a lock. How far it reaches is untested, so treat
-  a Codex call as having access to your files.
+  itself afterwards. Claude runs with no tools at all (`--tools ""`) and Hermes with one toolset, while Codex
+  (`--sandbox read-only`) and Antigravity (`agy -p --disable-slash-commands --sandbox`) restrict writes/shell commands,
+  NOT file reads — so either can open other files on this machine and send what it reads to its provider. "Do not use
+  tools" in the prompt is a request, not a lock. Treat Codex and `agy` calls as having read access to your files.
 - The send log records each attempt (time, command, agents, size, hash).
 - `diff-review` refuses a diff that matches a secret pattern.
 - The tool does not commit, push, delete or edit your projects.

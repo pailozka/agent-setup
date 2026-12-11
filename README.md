@@ -1,7 +1,7 @@
 # agent-setup
 
 A Python CLI that audits agent memory locally and runs parallel reviews with Claude Code, Codex,
-and Hermes.
+Hermes, and Antigravity (`agy`).
 
 ## What it does
 
@@ -19,6 +19,9 @@ Python 3 is enough for the local memory audit. Install the agent CLIs you want t
 
 ```bash
 git clone https://github.com/pailozka/agent-setup.git ~/agent-setup
+pipx install ~/agent-setup          # or: uv tool install ~/agent-setup
+
+# Or without pipx (stdlib only, no packaging step):
 mkdir -p ~/.local/bin
 ln -s ~/agent-setup/agent-setup ~/.local/bin/agent-setup   # must be on PATH
 
@@ -113,11 +116,11 @@ the same subscription:
              "trio":    ["claude-haiku", "claude-skeptic", "codex"]}}
 ```
 
-Kinds: `claude`, `codex`, `hermes`, `dsh`, or `custom` with a `cmd` list containing `{prompt}`.
+Kinds: `claude`, `codex`, `hermes`, `agy`, `dsh`, or `custom` with a `cmd` list containing `{prompt}`.
 Config lives in `~/.config/agent-setup/agents.json`, outside this repo.
 
 Instances of one model share blind spots, so their agreement is weaker evidence than agreement
-across vendors. For anything that matters, mix: `--agents claude-opus-impl,codex,hermes`.
+across vendors. For anything that matters, mix: `--agents claude-opus-impl,codex,hermes,agy`.
 
 ## Keep a verifier out of the first pass
 
@@ -142,13 +145,13 @@ supports the verdict. The dry run names the reviewer and verifier pools before a
 ## What the safety guarantees do not cover
 
 `--dry-run` shows the prompt this tool builds. Individual agent roles can add text, and agents
-may open files after launch. Claude is launched with no tools (`--tools ""`) and Hermes with one toolset, but **Codex
-gets a read-only OS sandbox, which blocks writes and not reads** — so a Codex call can open other
-files on this machine and send what it reads to OpenAI. "Do not use tools" in a prompt is a request,
-not a lock.
+may open files after launch. Claude is launched with no tools (`--tools ""`) and Hermes with one toolset,
+while **Codex (`--sandbox read-only`) and Antigravity (`agy -p --disable-slash-commands --sandbox`)
+constrain writes/shell execution, not file reads** — so either can open other files on this machine
+and send what it reads to its provider. "Do not use tools" in a prompt is a request, not a lock.
 
-The "sends data out" column is therefore a lower bound for every command that uses Codex, and the
-real reach is untested. For anything private, use an Anthropic-only group.
+The "sends data out" column is therefore a lower bound for commands that use Codex or `agy`, and the
+real reach is untested. For anything private, use a tool-disabled Claude group (`--agents claude`).
 
 Other limits, stated rather than hidden:
 
@@ -162,13 +165,15 @@ Other limits, stated rather than hidden:
 
 | Path | What |
 |---|---|
-| `agent-setup` | the CLI, one file, standard library only |
-| `tests/test_agent_setup.py` | offline tests with isolated `HOME` for the safety tests |
-| `agents/` | Claude Code subagents (`reviewer.md`, `critic.md`), copies of the live files in `~/.claude/agents/` |
-| `sync.sh` | copies those live files back into the repo |
+| `pyproject.toml` | stdlib-only package metadata (`pipx`/`uv tool` entry point) |
+| `agent-setup` | thin executable shim for running from a checkout or symlink |
+| `agent_setup/config.py` | config loading, secret patterns, `init`, `agents`, `log` |
+| `agent_setup/local.py` | strictly offline, read-only audits (`doctor`, `audit-memory`); imports no `subprocess` or runners |
+| `agent_setup/runners.py` | agent invocations (`ask`, `review`, `diff-review`, `--verify`, `check`, `delegate`) |
+| `agent_setup/cli.py` | `argparse` CLI entry point |
+| `tests/test_agent_setup.py` | offline tests with isolated `HOME` for safety and module-isolation checks |
+| `agents/` | reusable example Claude Code subagents (`reviewer.md`, `critic.md`) |
 
 ```bash
 python3 -m unittest discover -s tests
 ```
-
-Putting local commands in their own module would make it easier to check that they never send data.
