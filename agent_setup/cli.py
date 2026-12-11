@@ -25,6 +25,7 @@ matching secret pattern stops the command before preview or send.
 
 -v/--verify on review and diff-review cross-checks findings against the source (uses "verifiers" in
 agents.json if configured). Use --verifiers a,b to select the verification team explicitly.
+--sandbox [bwrap|off] isolates agent reads on Linux with bubblewrap (hiding SSH/cloud keys, transcripts, and target repo).
 --repeat N (1-5) on ask and review runs everything N times and reports which answers changed.
 
 review, ask, diff-review and check accept --group NAME or --agents a,b,c: an "agent" is a named instance
@@ -58,6 +59,14 @@ def main(argv=None):
             c.add_argument("--verifiers", help="comma-separated verifier agents, implies --verify")
             c.add_argument("--full", action="store_true", help="with --dry-run, show the whole payload")
             c.add_argument("--focus", metavar="TEXT", help="review goal, kept separate from the file (counts toward the size limit)")
+            c.add_argument(
+                "--sandbox",
+                nargs="?",
+                const="bwrap",
+                default=None,
+                choices=("bwrap", "off"),
+                help="isolate agent reads with Linux bubblewrap (bwrap) or disable configured sandbox (off)",
+            )
 
     q = sub.add_parser("ask")
     q.add_argument("question")
@@ -67,6 +76,14 @@ def main(argv=None):
     q.add_argument("--agents")
     q.add_argument("--group")
     q.add_argument("--repeat", type=int, default=1, help="run N times (1-5) and report which answers changed")
+    q.add_argument(
+        "--sandbox",
+        nargs="?",
+        const="bwrap",
+        default=None,
+        choices=("bwrap", "off"),
+        help="isolate agent reads with Linux bubblewrap (bwrap) or disable configured sandbox (off)",
+    )
 
     dr = sub.add_parser("diff-review", aliases=["dr"])
     dr.add_argument("dir", nargs="?", default=".")
@@ -80,6 +97,14 @@ def main(argv=None):
     dr.add_argument("--full", action="store_true", help="with --dry-run, show the whole payload")
     dr.add_argument("-u", "--include-untracked", action="store_true", help="include new UTF-8 text files in the working tree")
     dr.add_argument("--verbose", action="store_true", help="show each reviewer's full response")
+    dr.add_argument(
+        "--sandbox",
+        nargs="?",
+        const="bwrap",
+        default=None,
+        choices=("bwrap", "off"),
+        help="isolate agent reads with Linux bubblewrap (bwrap) or disable configured sandbox (off)",
+    )
 
     audit = sub.add_parser("audit-memory")
     audit.add_argument("--repo", metavar="DIR", help="audit a local Agent Memory Repo directory")
@@ -124,6 +149,7 @@ def main(argv=None):
                 verbose=a.verbose,
                 verifiers=verifiers,
                 conf=conf,
+                sandbox=a.sandbox,
             )
         return runners.review(
             a.path,
@@ -136,6 +162,7 @@ def main(argv=None):
             verifiers=verifiers,
             conf=conf,
             focus=a.focus,
+            sandbox=a.sandbox,
         )
     if a.cmd == "audit-memory":
         return local.audit_memory_repo(a.repo) if a.repo is not None else local.audit_memory()
@@ -157,6 +184,7 @@ def main(argv=None):
             config.pick_names(config.load_conf(), a.agents, a.group),
             runners.clamp(a.repeat),
             a.full,
+            sandbox=a.sandbox,
         )
     ap.print_help()
     return 1

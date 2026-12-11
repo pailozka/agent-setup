@@ -88,6 +88,18 @@ def default_verifiers(conf):
     return pick_names(conf, text, None)
 
 
+def sandbox_config(conf):
+    mode = conf.get("sandbox") or "off"
+    if mode not in ("off", "bwrap"):
+        sys.exit(f"unknown sandbox mode '{mode}' (use off or bwrap)")
+    raw_hide = conf.get("sandbox_hide") or []
+    entries = list(raw_hide) if isinstance(raw_hide, list) else [x for x in str(raw_hide).split(",") if x.strip()]
+    env_hide = os.environ.get("AGENT_SETUP_SANDBOX_HIDE", "")
+    if env_hide:
+        entries.extend(x for x in env_hide.split(":") if x)
+    return mode, [Path(str(p)).expanduser() for p in entries if str(p).strip()]
+
+
 def agents_cmd():
     conf = load_conf()
     src = CONF if CONF.exists() else "built-in default (run `agent-setup init` to create a config)"
@@ -109,6 +121,9 @@ def agents_cmd():
     if verifiers:
         items = verifiers if isinstance(verifiers, list) else [x.strip() for x in str(verifiers).split(",") if x.strip()]
         print(f"  verifiers: {', '.join(items)}")
+    sandbox = conf.get("sandbox")
+    if sandbox and sandbox != "off":
+        print(f"  sandbox: {sandbox}")
     return 0
 
 

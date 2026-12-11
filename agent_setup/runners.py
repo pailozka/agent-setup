@@ -16,6 +16,28 @@ from pathlib import Path
 from . import config
 
 
+MAX_ARGV_BYTES = 120_000
+BWRAP_STATE_DIRS = {
+    "claude": ".claude",
+    "codex": ".codex",
+    "hermes": ".hermes",
+    "agy": ".gemini",
+}
+BWRAP_DEFAULT_HIDE = (".ssh", ".aws", ".kube", ".gnupg", ".claude/projects", ".codex/sessions")
+
+
+def classify_failure(returncode, stderr):
+    """Classify non-zero CLI failures without exposing raw stderr or secrets."""
+    text = (stderr or "").lower()
+    if any(k in text for k in ("rate limit", "rate_limit", "quota", "429", "too many requests")):
+        return f"exit {returncode} (quota/rate limit)"
+    if any(k in text for k in ("unauthorized", "invalid api key", "authentication", "not logged in", "login", "401", "403")):
+        return f"exit {returncode} (auth error)"
+    if any(k in text for k in ("model not found", "unknown model", "404")):
+        return f"exit {returncode} (model not found)"
+    return f"exit {returncode}"
+
+
 def run_agent(cmd, timeout, cwd=None):
     """Run one agent; never raise, never wait on stdin. Returns (status, stdout)."""
     try:
@@ -24,7 +46,7 @@ def run_agent(cmd, timeout, cwd=None):
         return f"timed out after {timeout}s", ""
     except Exception as e:
         return f"failed to start: {e}", ""
-    return ("ok" if r.returncode == 0 else f"exit {r.returncode}"), r.stdout
+    return ("ok" if r.returncode == 0 else classify_failure(r.returncode, r.stderr)), r.stdout
 
 
 class Flow:
@@ -107,11 +129,15 @@ def norm(s):
     return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
 
-def agent_cmd(name, spec, prompt, cwd, *, ignore_rules=True):
+def agent_cmd(name, spec, prompt, cwd, *, ignore_rules=True, sandbox=None):
     """One agent instance = a CLI kind + optional model, provider and role text. The same kind can appear many times."""
     kind = spec.get("kind", name)
     role = spec.get("role", "")
     p = (role + "\n\n" if role else "") + prompt
+    if kind in ("claude", "codex", "hermes", "agy", "dsh"):
+        nbytes = len(p.encode("utf-8"))
+        if nbytes > MAX_ARGV_BYTES:
+            sys.exit(f"agent '{name}': prompt is {nbytes:,} UTF-8 bytes, over the {MAX_ARGV_BYTES:,}-byte argv limit")
     model = spec.get("model")
     if kind == "claude":
         return ["claude", "-p", p, "--tools", ""] + (["--model", model] if model else [])
@@ -144,7 +170,9 @@ def agent_cmd(name, spec, prompt, cwd, *, ignore_rules=True):
             p,
         ]
     if kind == "agy":
-        return ["agy", "-p", p, "--disable-slash-commands", "--sandbox"] + (["--model", model] if model else [])
+        # Omit inner --sandbox when outer bwrap is active because nested bwrap fails on restricted kernels.
+        sb_args = [] if sandbox == "bwrap" else ["--sandbox"]
+        return ["agy", "-p", p, "--disable-slash-commands", *sb_args] + (["--model", model] if model else [])
     if kind == "dsh":  # DeepSeek Harness, headless profile: prints the final answer. Tools are NOT restricted by agent-setup.
         return ["env", "-C", cwd, "dsh", "--profile", spec.get("profile", "headless"), p]
     if kind == "custom" and spec.get("cmd"):
@@ -152,10 +180,54 @@ def agent_cmd(name, spec, prompt, cwd, *, ignore_rules=True):
     sys.exit(f"agent '{name}': unknown kind '{kind}' (use claude, codex, hermes, agy, dsh or custom with a cmd list)")
 
 
-def build_cmds(prompt, cwd="/tmp", names=None, *, conf=None, ignore_rules=True):
+def bwrap_wrap(cmd, kind, hide_paths=()):
+    """Wrap cmd in a Linux bubblewrap read-isolation mount namespace (fail-closed)."""
+    if not sys.platform.startswith("linux"):
+        sys.exit("sandbox 'bwrap' is only supported on Linux.")
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        sys.exit("sandbox 'bwrap' requested, but 'bwrap' is not on PATH (install bubblewrap).")
+    args = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    if kind in BWRAP_STATE_DIRS:
+        state_dir = config.HOME / BWRAP_STATE_DIRS[kind]
+        if state_dir.is_dir():
+            # Bind state dir BEFORE applying --tmpfs overlays on nested transcript dirs.
+            args.extend(["--bind", str(state_dir), str(state_dir)])
+    home_resolved = config.HOME.resolve()
+    skip = {Path("/"), Path("/tmp"), home_resolved, config.HOME}
+    seen = set()
+    candidates = [config.HOME / rel for rel in BWRAP_DEFAULT_HIDE] + [Path(p).expanduser() for p in hide_paths]
+    for raw_path in candidates:
+        try:
+            resolved = raw_path.resolve()
+        except OSError:
+            continue
+        if raw_path in skip or resolved in skip:
+            continue
+        key = str(raw_path)
+        if key in seen or not raw_path.exists():
+            continue
+        seen.add(key)
+        if raw_path.is_dir():
+            args.extend(["--tmpfs", key])
+        elif raw_path.is_file():
+            args.extend(["--ro-bind", "/dev/null", key])
+    return [*args, "--", *cmd]
+
+
+def build_cmds(prompt, cwd="/tmp", names=None, *, conf=None, ignore_rules=True, sandbox=None, hide_paths=()):
     conf = config.load_conf() if conf is None else conf
     names = names or config.pick_names(conf, None, None)
-    return {n: agent_cmd(n, conf["agents"][n], prompt, cwd, ignore_rules=ignore_rules) for n in names}
+    cfg_mode, cfg_hide = config.sandbox_config(conf)
+    mode = cfg_mode if sandbox is None else sandbox
+    cmds = {}
+    for n in names:
+        spec = conf["agents"][n]
+        cmd = agent_cmd(n, spec, prompt, cwd, ignore_rules=ignore_rules, sandbox=mode)
+        if mode == "bwrap":
+            cmd = bwrap_wrap(cmd, spec.get("kind", n), (*cfg_hide, *hide_paths))
+        cmds[n] = cmd
+    return cmds
 
 
 def confirm_send(summary, refusal, yes):
@@ -351,12 +423,15 @@ def family_relationship(family, reporting_families):
     return "different model family"
 
 
-def run_verifiers(requests, source, agents):
+def run_verifiers(requests, source, agents, *, sandbox=None, hide_paths=()):
     """Return verdicts in the same order as the (verifier, claim) requests."""
-    cmds = {
-        f"v{i} {name}": agent_cmd(name, agents[name], VQ + claim + "\n\n=== SOURCE ===\n" + source, "/tmp")
-        for i, (name, claim) in enumerate(requests, 1)
-    }
+    cmds = {}
+    for i, (name, claim) in enumerate(requests, 1):
+        spec = agents[name]
+        cmd = agent_cmd(name, spec, VQ + claim + "\n\n=== SOURCE ===\n" + source, "/tmp", sandbox=sandbox)
+        if sandbox == "bwrap":
+            cmd = bwrap_wrap(cmd, spec.get("kind", name), hide_paths)
+        cmds[f"v{i} {name}"] = cmd
     log_send("verify", sorted({name for name, _ in requests}), source)
     results = run_rounds(cmds, "verifying", 1)[0]
     source_text = " ".join(source.split())
@@ -371,7 +446,7 @@ def run_verifiers(requests, source, agents):
     return verdicts
 
 
-def verify_findings(findings, source, pool, agents, reviewers):
+def verify_findings(findings, source, pool, agents, reviewers, *, sandbox=None, hide_paths=()):
     """Assign one verifier per eligible finding, with the highest severities first."""
     families = {name: model_family(name, spec) for name, spec in agents.items()}
     preference = ("different model family", "model family unknown", "same model family")
@@ -408,7 +483,8 @@ def verify_findings(findings, source, pool, agents, reviewers):
             assigned[verifier] += 1
     if pending:
         requests = [(name, claim) for name, claim, _ in pending.values()]
-        verdicts = run_verifiers(requests, source, agents)
+        verifiers_kwargs = {"sandbox": sandbox, "hide_paths": hide_paths} if sandbox == "bwrap" else {}
+        verdicts = run_verifiers(requests, source, agents, **verifiers_kwargs)
         for (key, (name, _, relationship)), (verdict, evidence) in zip(pending.items(), verdicts):
             detail = f" | {evidence}" if evidence else ""
             checks[key] = f"{verdict} ({name}){detail} [{relationship}]"
@@ -442,7 +518,7 @@ def review_summary(results):
     return ""
 
 
-def review(f, yes, dry, names=None, repeat=1, verify=False, full=False, *, verifiers=None, conf=None, focus=None):
+def review(f, yes, dry, names=None, repeat=1, verify=False, full=False, *, verifiers=None, conf=None, focus=None, sandbox=None):
     f = Path(f).expanduser().resolve()
     if not f.is_file():
         sys.exit(f"{f}: not a file")
@@ -464,10 +540,14 @@ def review(f, yes, dry, names=None, repeat=1, verify=False, full=False, *, verif
     if config.SECRET.search(txt):
         sys.exit(f"{f.name} matches a secret pattern; nothing was shown or sent. Remove it and retry.")
     conf = config.load_conf() if conf is None else conf
-    cmds = build_cmds(prompt, "/tmp", names, conf=conf)
+    cfg_mode, cfg_hide = config.sandbox_config(conf)
+    mode = cfg_mode if sandbox is None else sandbox
+    hide = (f.parent,) if mode == "bwrap" else ()
+    cmds = build_cmds(prompt, "/tmp", names, conf=conf, sandbox=mode, hide_paths=hide)
     pool = list(cmds) if verifiers is None else verifiers
+    sb = " [sandbox: bwrap]" if mode == "bwrap" else ""
     if dry:
-        print(f"would send {f.name} ({len(txt)} chars) to: {', '.join(cmds)}" + (f", {repeat} times each" if repeat > 1 else ""))
+        print(f"would send {f.name} ({len(txt)} chars) to: {', '.join(cmds)}{sb}" + (f", {repeat} times each" if repeat > 1 else ""))
         preview(prompt, full)
         if verify:
             preview_verification(pool)
@@ -475,7 +555,7 @@ def review(f, yes, dry, names=None, repeat=1, verify=False, full=False, *, verif
     targets = f" and may send it to verifiers {', '.join(pool)}" if verify else ""
     summary_verifiers = f" (verifiers: {', '.join(pool)})" if verify else ""
     confirm_send(
-        f"Send {f.name} ({len(txt)} chars) to {', '.join(cmds)}{summary_verifiers}?",
+        f"Send {f.name} ({len(txt)} chars) to {', '.join(cmds)}{summary_verifiers}{sb}?",
         f"review sends the file to {', '.join(cmds)}{targets}. Re-run with --yes (or --dry-run).",
         yes,
     )
@@ -492,7 +572,8 @@ def review(f, yes, dry, names=None, repeat=1, verify=False, full=False, *, verif
         print("\n".join(stability_review(rounds)))
     if verify:
         findings, _ = review_findings(res)
-        print_findings(findings, verify_findings(findings, txt, pool, conf["agents"], res))
+        vkwargs = {"sandbox": mode, "hide_paths": (*cfg_hide, *hide)} if mode == "bwrap" else {}
+        print_findings(findings, verify_findings(findings, txt, pool, conf["agents"], res, **vkwargs))
     summary = review_summary(res)
     if summary:
         print(f"\n{summary}")
@@ -506,19 +587,23 @@ AQ = (
 )
 
 
-def ask(q, yes, dry, names=None, repeat=1, full=False):
+def ask(q, yes, dry, names=None, repeat=1, full=False, *, sandbox=None):
     if len(q) > config.MAX:
         sys.exit("question too long")
     prompt = AQ + q
     if config.SECRET.search(q):
         sys.exit("the question matches a secret pattern; nothing was shown or sent. Remove it and retry.")
-    cmds = build_cmds(prompt, "/tmp", names)
+    conf = config.load_conf()
+    cfg_mode, _ = config.sandbox_config(conf)
+    mode = cfg_mode if sandbox is None else sandbox
+    cmds = build_cmds(prompt, "/tmp", names, conf=conf, sandbox=mode)
+    sb = " [sandbox: bwrap]" if mode == "bwrap" else ""
     if dry:
-        print(f"would send {len(q)} chars to: {', '.join(cmds)}" + (f", {repeat} times each" if repeat > 1 else ""))
+        print(f"would send {len(q)} chars to: {', '.join(cmds)}{sb}" + (f", {repeat} times each" if repeat > 1 else ""))
         preview(prompt, full)
         return 0
     confirm_send(
-        f"Send question ({len(q)} chars) to {', '.join(cmds)}?",
+        f"Send question ({len(q)} chars) to {', '.join(cmds)}{sb}?",
         f"ask sends the question to {', '.join(cmds)}. No secrets in it. Re-run with --yes (or --dry-run).",
         yes,
     )
@@ -796,6 +881,7 @@ def diff_review(
     verbose=False,
     verifiers=None,
     conf=None,
+    sandbox=None,
 ):
     d = Path(d).expanduser().resolve()
     top = diff_git(d, "rev-parse", "--show-toplevel")
@@ -812,10 +898,14 @@ def diff_review(
         print_diff_coverage(included, skipped, binary)
         return 0
     conf = config.load_conf() if conf is None else conf
+    cfg_mode, cfg_hide = config.sandbox_config(conf)
+    mode = cfg_mode if sandbox is None else sandbox
+    hide = (root,) if mode == "bwrap" else ()
     names = names or config.pick_names(conf, None, None)
     pool = names if verifiers is None else verifiers
+    sb = " [sandbox: bwrap]" if mode == "bwrap" else ""
     if dry:
-        print(f"would send {len(source)} chars of review input from {root.name} to {', '.join(names)}")
+        print(f"would send {len(source)} chars of review input from {root.name} to {', '.join(names)}{sb}")
         preview(DQ + source, full)
         if verify:
             preview_verification(pool)
@@ -824,15 +914,16 @@ def diff_review(
     targets = f" and may send it to verifiers {', '.join(pool)}" if verify else ""
     summary_verifiers = f" (verifiers: {', '.join(pool)})" if verify else ""
     confirm_send(
-        f"Send {len(source)} chars from {root.name} to {', '.join(names)}{summary_verifiers}?",
+        f"Send {len(source)} chars from {root.name} to {', '.join(names)}{summary_verifiers}{sb}?",
         f"diff-review sends the review input to {', '.join(names)}{targets}. Re-run with --yes (or --dry-run).",
         yes,
     )
-    cmds = build_cmds(DQ + source, "/tmp", names, conf=conf)
+    cmds = build_cmds(DQ + source, "/tmp", names, conf=conf, sandbox=mode, hide_paths=hide)
     log_send("diff-review", names, source)
     results = run_rounds(cmds, "reviewing diff", 1)[0]
     findings, reviewers = review_findings(results)
-    checks = verify_findings(findings, source, pool, conf["agents"], results) if verify else None
+    vkwargs = {"sandbox": mode, "hide_paths": (*cfg_hide, *hide)} if mode == "bwrap" else {}
+    checks = verify_findings(findings, source, pool, conf["agents"], results, **vkwargs) if verify else None
     print_findings(findings, checks)
     print_diff_coverage(included, skipped, binary, reviewers)
     if verbose:

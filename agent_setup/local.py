@@ -36,24 +36,46 @@ AGY_RULE_BYTE_CAP = 24_000
 def doctor():
     out = []
 
-    def line(level, msg):
+    def line(level, msg, fix=None):
         out.append(f"{level:5} {msg}")
+        if fix:
+            out.append(f"      fix: {fix}")
         return level
 
     found_clis = {b: bool(shutil.which(b)) for b in config.KNOWN_KINDS}
     for b, present in found_clis.items():
         line("ok" if present else "note", f"{b} on PATH" if present else f"{b} not found on PATH")
     if not any(found_clis.values()):
-        line("WARN", "no supported agent CLIs found on PATH (claude, codex, hermes, agy)")
+        line(
+            "WARN",
+            "no supported agent CLIs found on PATH (claude, codex, hermes, agy)",
+            fix="install at least one CLI (claude, codex, hermes, or agy)",
+        )
 
     on_path = bool(shutil.which("agent-setup")) or (config.HOME / ".local/bin/agent-setup").exists()
     line("ok" if on_path else "note", "agent-setup on PATH" if on_path else "agent-setup not found on PATH")
+
+    if sys.platform.startswith("linux"):
+        if shutil.which("bwrap"):
+            line("ok", "bwrap on PATH (supports --sandbox)")
+        else:
+            line(
+                "note",
+                "bwrap not found on PATH (--sandbox unavailable)",
+                fix="sudo apt install bubblewrap",
+            )
+    else:
+        line("note", "bwrap sandbox is Linux-only")
 
     kube_dir = config.HOME / ".kube"
     if kube_dir.exists():
         for k in sorted(kube_dir.glob("*.yaml")):
             m = stat.S_IMODE(k.stat().st_mode)
-            line("ok" if m == 0o600 else "WARN", f"{k.name} permissions {oct(m)[2:]} (want 600)")
+            line(
+                "ok" if m == 0o600 else "WARN",
+                f"{k.name} permissions {oct(m)[2:]} (want 600)",
+                fix=None if m == 0o600 else f"chmod 600 {k}",
+            )
 
     claude_settings = config.HOME / ".claude/settings.json"
     if claude_settings.exists():
@@ -62,9 +84,11 @@ def doctor():
                 s = json.load(fh)
             p = s.get("permissions", {})
             if found_clis["hermes"] or (config.HOME / ".hermes").exists():
+                has_hermes_deny = "mcp__hermes__permissions_respond" in p.get("deny", [])
                 line(
-                    "ok" if "mcp__hermes__permissions_respond" in p.get("deny", []) else "WARN",
+                    "ok" if has_hermes_deny else "WARN",
                     "Claude denies hermes permissions_respond",
+                    fix=None if has_hermes_deny else 'add "mcp__hermes__permissions_respond" to permissions.deny in ~/.claude/settings.json',
                 )
             leaked = [r for r in p.get("allow", []) if config.SECRET.search(r)]
             line(
@@ -72,6 +96,7 @@ def doctor():
                 f"Claude global: {len(leaked)} allow rules contain a secret-like value"
                 if leaked
                 else "Claude global: no secret-like values inside allow rules",
+                fix="remove secret values from permissions.allow in ~/.claude/settings.json" if leaked else None,
             )
             has_env_deny = any(".env" in x for x in p.get("deny", []))
             line(
@@ -85,9 +110,14 @@ def doctor():
                 "ok" if not risky else "WARN",
                 f"Claude global: {len(risky)} wildcard rules that run code/write/publish"
                 + (f" e.g. {risky[0][:60]}" if risky else ""),
+                fix="tighten wildcard Bash(...) entries in ~/.claude/settings.json" if risky else None,
             )
         except Exception as e:
-            line("WARN", f"cannot read ~/.claude/settings.json ({e})")
+            line(
+                "WARN",
+                f"cannot read ~/.claude/settings.json ({e})",
+                fix="check JSON syntax in ~/.claude/settings.json",
+            )
 
     proj_files = []
     for root in config.paths():
@@ -107,7 +137,11 @@ def doctor():
                 allow = json.load(fh).get("permissions", {}).get("allow", [])
             risky = [r for r in allow if r.endswith(" *)") and CODE_RUN.search(r)]
             if risky:
-                line("WARN", f"{proj.parent.parent.name}/{proj.name}: {len(risky)} risky wildcard rules e.g. {risky[0][:55]}")
+                line(
+                    "WARN",
+                    f"{proj.parent.parent.name}/{proj.name}: {len(risky)} risky wildcard rules e.g. {risky[0][:55]}",
+                    fix=f"tighten wildcard Bash(...) entries in {proj}",
+                )
         except Exception:
             pass
 
@@ -124,7 +158,12 @@ def doctor():
 
             with open(hermes_cfg, encoding="utf-8") as fh:
                 c = yaml.safe_load(fh) or {}
-            line("ok" if c.get("memory", {}).get("write_approval") else "WARN", "Hermes memory.write_approval on")
+            wa = bool(c.get("memory", {}).get("write_approval"))
+            line(
+                "ok" if wa else "WARN",
+                "Hermes memory.write_approval on",
+                fix=None if wa else "set memory.write_approval: true in ~/.hermes/config.yaml",
+            )
             on = c.get("memory", {}).get("provider") == "holographic"
             line(
                 "note" if on else "ok",
@@ -135,7 +174,11 @@ def doctor():
         except ModuleNotFoundError:
             line("note", "PyYAML not installed; skipped ~/.hermes/config.yaml check")
         except Exception as e:
-            line("WARN", f"cannot read Hermes config ({e})")
+            line(
+                "WARN",
+                f"cannot read Hermes config ({e})",
+                fix="check YAML syntax in ~/.hermes/config.yaml",
+            )
 
     for rule_name in ("GEMINI.md", "AGENTS.md"):
         rule_file = config.HOME / ".gemini" / rule_name
@@ -144,7 +187,11 @@ def doctor():
             if size == 0:
                 line("note", f"Antigravity global ~/.gemini/{rule_name} is empty")
             elif size > AGY_RULE_BYTE_CAP:
-                line("WARN", f"Antigravity global ~/.gemini/{rule_name} is {size:,} bytes (over {AGY_RULE_BYTE_CAP:,}-byte cap)")
+                line(
+                    "WARN",
+                    f"Antigravity global ~/.gemini/{rule_name} is {size:,} bytes (over {AGY_RULE_BYTE_CAP:,}-byte cap)",
+                    fix=f"trim ~/.gemini/{rule_name} below {AGY_RULE_BYTE_CAP:,} bytes or move details into skills",
+                )
             else:
                 line("ok", f"Antigravity global ~/.gemini/{rule_name} ({size:,} bytes)")
 
@@ -157,9 +204,18 @@ def doctor():
             line(
                 "WARN" if perm == "always-proceed" else "ok",
                 f"Antigravity CLI toolPermission={perm}",
+                fix=(
+                    "run /config or /permissions in agy and set toolPermission to request-review or proceed-in-sandbox"
+                    if perm == "always-proceed"
+                    else None
+                ),
             )
             if agy_cfg.get("allowNonWorkspaceAccess"):
-                line("WARN", "Antigravity CLI allowNonWorkspaceAccess is true")
+                line(
+                    "WARN",
+                    "Antigravity CLI allowNonWorkspaceAccess is true",
+                    fix="set allowNonWorkspaceAccess to false in ~/.gemini/antigravity-cli/settings.json",
+                )
             sandbox_on = bool(agy_cfg.get("enableTerminalSandbox"))
             line(
                 "ok" if sandbox_on else "note",
@@ -168,7 +224,11 @@ def doctor():
                 else "Antigravity CLI enableTerminalSandbox is off",
             )
         except Exception as e:
-            line("WARN", f"cannot read ~/.gemini/antigravity-cli/settings.json ({e})")
+            line(
+                "WARN",
+                f"cannot read ~/.gemini/antigravity-cli/settings.json ({e})",
+                fix="check JSON syntax in ~/.gemini/antigravity-cli/settings.json",
+            )
 
     print("\n".join(out))
     print("\nok = fine, WARN = look at it, note = info / accepted risk")

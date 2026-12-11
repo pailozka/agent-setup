@@ -23,11 +23,12 @@ A found CLI is not proof it works. Test with `agent-setup ask "hello" --dry-run`
 You commit yourself. Read the answers side by side: where only one agent raised something, check it against the code or data.
 
 ## Commands
-- `doctor` checks installed CLIs (`claude`, `codex`, `hermes`, `agy`) and audits configs that exist on your machine (Claude allow/deny rules, Codex rules, Hermes memory settings, Antigravity global rules and CLI settings, kube file permissions).
+- `doctor` checks installed CLIs (`claude`, `codex`, `hermes`, `agy`), `bwrap` availability, and configs that exist on your machine (Claude allow/deny rules, Codex rules, Hermes memory settings, Antigravity global rules and CLI settings, kube file permissions), printing a `fix:` line under warnings.
 - `check PROJECT [--agents a,b | --group NAME] --yes` asks selected agents to quote the first bold rules of the project's `AGENTS.md` without opening files. PASS means the rules were loaded, not that they are followed. One retry per agent.
 - `ask "QUESTION" [-y]`, `review FILE [-y]`, `diff-review [DIR] [--range A..B] [-y]` (alias `dr`) send text to the agents in a group.
 - `diff-review` (`dr`) shows who raised each claim and lists reviewer failures under Coverage. Use `--verbose` to see each reviewer's full response. Use `-u` / `--include-untracked` on a working-tree review to include new, non-ignored UTF-8 text files. Check Coverage for any files skipped.
 - `delegate DIR "task" [--agent codex] [-y]` runs one agent on a task in a throwaway Git worktree (HEAD only; your uncommitted changes are not copied), then shows the diff. Codex's OS sandbox stops it WRITING outside the worktree, but not reading elsewhere on the machine; Claude gets file tools only; Hermes is refused. It never merges or commits; the command to discard the worktree is printed.
+- `--sandbox [bwrap|off]` on `ask`, `review`, and `diff-review` (`dr`) wraps each agent call in a Linux `bubblewrap` (`bwrap`) namespace that mounts `/` read-only and hides `~/.ssh`, `~/.aws`, `~/.kube`, `~/.gnupg`, session transcripts, the target repo/file directory, and paths in `"sandbox_hide"` / `AGENT_SETUP_SANDBOX_HIDE`. Fails closed if `bwrap` is missing or on macOS. Unhidden folders in `$HOME` remain readable unless listed in `sandbox_hide`.
 - `--dry-run` on `ask`, `review` and `diff-review` shows the prompt the CLI builds. Add `--full` to see the entire prompt. A configured agent role can add text when the agent launches. A credential pattern in the input stops the command before preview or send.
 - Use `-v` / `--verify` to cross-check claims with `"verifiers"` from `agents.json` (if set) or reviewers from the first pass who did not report them. Use `--verifiers NAME[,NAME...]` to assign a separate pool explicitly. Both work on `review` and `diff-review` (`dr`). The scheduler checks up to six claims in severity order and shows the verifier and model-family relationship beside each verdict.
 - `--repeat N` (1-5) on `ask` and `review` runs everything N times and reports which picks or issues changed between runs.
@@ -52,8 +53,10 @@ Edit `~/.config/agent-setup/agents.json`: an agent is a name plus `kind` (`claud
 - **What the preview does not cover.** `--dry-run` shows the text this tool hands over, not what an agent opens by
   itself afterwards. Claude runs with no tools at all (`--tools ""`) and Hermes with one toolset, while Codex
   (`--sandbox read-only`) and Antigravity (`agy -p --disable-slash-commands --sandbox`) restrict writes/shell commands,
-  NOT file reads — so either can open other files on this machine and send what it reads to its provider. "Do not use
-  tools" in the prompt is a request, not a lock. Treat Codex and `agy` calls as having read access to your files.
+  NOT file reads — so without `--sandbox` on Linux (`bwrap`), either can open other files on this machine and send
+  what it reads to its provider. "Do not use tools" in the prompt is a request, not a lock. Treat non-`bwrap` Codex
+  and `agy` calls as having read access to your files, and list extra private `$HOME` folders in `"sandbox_hide"` or
+  `AGENT_SETUP_SANDBOX_HIDE` when using `--sandbox`.
 - The send log records each attempt (time, command, agents, size, hash).
 - `diff-review` refuses a diff that matches a secret pattern.
 - The tool does not commit, push, delete or edit your projects.

@@ -729,8 +729,29 @@ class Doctor(unittest.TestCase):
                     self.assertEqual(local.doctor(), 0)
                 text = out.getvalue()
                 self.assertIn("WARN  Antigravity global ~/.gemini/GEMINI.md", text)
+                self.assertIn("      fix: trim ~/.gemini/GEMINI.md", text)
                 self.assertIn("WARN  Antigravity CLI toolPermission=always-proceed", text)
+                self.assertIn("      fix: run /config or /permissions in agy", text)
                 self.assertIn("WARN  Antigravity CLI allowNonWorkspaceAccess is true", text)
+                self.assertIn("note  bwrap not found on PATH (--sandbox unavailable)", text)
+                self.assertIn("      fix: sudo apt install bubblewrap", text)
+        finally:
+            config.HOME, config.CONF = old_home, old_conf
+
+    def test_doctor_reports_bwrap_when_present(self):
+        old_home, old_conf = config.HOME, config.CONF
+        try:
+            with tempfile.TemporaryDirectory() as home:
+                config.HOME = Path(home)
+                config.CONF = config.HOME / ".config/agent-setup/agents.json"
+                out = io.StringIO()
+                with (
+                    mock.patch.object(sys, "platform", "linux"),
+                    mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("agy", "bwrap") else None),
+                    contextlib.redirect_stdout(out),
+                ):
+                    self.assertEqual(local.doctor(), 0)
+                self.assertIn("ok    bwrap on PATH (supports --sandbox)", out.getvalue())
         finally:
             config.HOME, config.CONF = old_home, old_conf
 
@@ -862,6 +883,110 @@ class UxShortcutsAndConfirm(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(SystemExit, "cancelled\\."):
                     runners.confirm_send("Send?", "must pass --yes", False)
+
+
+class SandboxAndGuards(unittest.TestCase):
+    def test_bwrap_wrap_mounts_and_hides_sensitively(self):
+        old_home = config.HOME
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp) / "home"
+                (home / ".ssh").mkdir(parents=True)
+                (home / ".claude/projects").mkdir(parents=True)
+                (home / ".codex/sessions").mkdir(parents=True)
+                repo = Path(tmp) / "secret-repo"
+                repo.mkdir()
+                secret_file = Path(tmp) / "private.txt"
+                secret_file.write_text("top secret", encoding="utf-8")
+                config.HOME = home
+                with (
+                    mock.patch.object(sys, "platform", "linux"),
+                    mock.patch("shutil.which", return_value="/usr/bin/bwrap"),
+                ):
+                    wrapped = runners.bwrap_wrap(
+                        ["claude", "-p", "hi"],
+                        "claude",
+                        hide_paths=(repo, secret_file, home, Path("/"), Path("/tmp")),
+                    )
+                self.assertEqual(wrapped[:2], ["/usr/bin/bwrap", "--ro-bind"])
+                self.assertIn("/tmp", wrapped)
+                joined = " ".join(wrapped)
+                self.assertIn(f"--bind {home / '.claude'} {home / '.claude'}", joined)
+                self.assertIn(f"--tmpfs {home / '.ssh'}", joined)
+                self.assertIn(f"--tmpfs {home / '.claude/projects'}", joined)
+                self.assertIn(f"--tmpfs {home / '.codex/sessions'}", joined)
+                self.assertIn(f"--tmpfs {repo}", joined)
+                self.assertIn(f"--ro-bind /dev/null {secret_file}", joined)
+                # State dir bind must precede nested --tmpfs overlay on .claude/projects.
+                self.assertLess(wrapped.index(str(home / ".claude")), wrapped.index(str(home / ".claude/projects")))
+                # Never hide $HOME, /, or replace /tmp via hide_paths beyond the single base /tmp tmpfs.
+                tmpfs_targets = [wrapped[i + 1] for i in range(len(wrapped) - 1) if wrapped[i] == "--tmpfs"]
+                self.assertNotIn(str(home), tmpfs_targets)
+                self.assertNotIn("/", tmpfs_targets)
+                self.assertEqual(tmpfs_targets.count("/tmp"), 1)
+        finally:
+            config.HOME = old_home
+
+    def test_bwrap_wrap_fails_closed_when_missing_or_non_linux(self):
+        with mock.patch.object(sys, "platform", "darwin"):
+            with self.assertRaisesRegex(SystemExit, "only supported on Linux"):
+                runners.bwrap_wrap(["echo"], "agy")
+        with mock.patch.object(sys, "platform", "linux"), mock.patch("shutil.which", return_value=None):
+            with self.assertRaisesRegex(SystemExit, "not on PATH"):
+                runners.bwrap_wrap(["echo"], "agy")
+
+    def test_agy_omits_inner_sandbox_under_bwrap(self):
+        normal = runners.agent_cmd("agy", {"kind": "agy"}, "Q", "/tmp")
+        wrapped = runners.agent_cmd("agy", {"kind": "agy"}, "Q", "/tmp", sandbox="bwrap")
+        self.assertIn("--sandbox", normal)
+        self.assertNotIn("--sandbox", wrapped)
+
+    def test_max_argv_bytes_guard(self):
+        big = "é" * (runners.MAX_ARGV_BYTES // 2 + 10)  # > 120,000 UTF-8 bytes
+        with self.assertRaisesRegex(SystemExit, "argv limit"):
+            runners.agent_cmd("agy", {"kind": "agy"}, big, "/tmp")
+
+    def test_classify_failure_never_leaks_secrets(self):
+        secret = "sk-" + "z" * 24
+        self.assertEqual(runners.classify_failure(1, f"429 rate limit exceeded token={secret}"), "exit 1 (quota/rate limit)")
+        self.assertEqual(runners.classify_failure(2, f"401 Unauthorized: invalid API key {secret}"), "exit 2 (auth error)")
+        self.assertEqual(runners.classify_failure(1, "HTTP 404 model not found"), "exit 1 (model not found)")
+        self.assertEqual(runners.classify_failure(3, f"random crash {secret}"), "exit 3")
+        for msg in (
+            runners.classify_failure(1, secret),
+            runners.classify_failure(1, f"401 {secret}"),
+        ):
+            self.assertNotIn(secret, msg)
+
+    def test_cli_sandbox_dry_run_shows_bwrap_banner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            home.mkdir()
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            env = {**os.environ, "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull}
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], env=env, check=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            old_home, old_conf = config.HOME, config.CONF
+            try:
+                config.HOME = home
+                config.CONF = home / ".config/agent-setup/agents.json"
+                with (
+                    mock.patch.object(sys, "platform", "linux"),
+                    mock.patch("shutil.which", return_value="/usr/bin/bwrap"),
+                ):
+                    out_ask = io.StringIO()
+                    with contextlib.redirect_stdout(out_ask):
+                        self.assertEqual(cli.main(["ask", "A or B?", "--sandbox", "--dry-run"]), 0)
+                    self.assertIn("[sandbox: bwrap]", out_ask.getvalue())
+
+                    out_dr = io.StringIO()
+                    with contextlib.redirect_stdout(out_dr):
+                        self.assertEqual(cli.main(["dr", str(repo), "-u", "-v", "--sandbox", "--dry-run"]), 0)
+                    self.assertIn("[sandbox: bwrap]", out_dr.getvalue())
+            finally:
+                config.HOME, config.CONF = old_home, old_conf
 
 
 if __name__ == "__main__":

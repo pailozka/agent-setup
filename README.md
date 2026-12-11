@@ -87,12 +87,14 @@ diff --git a/README.md b/README.md
 | `check PROJECT [-y]` | do the agents actually *load* a project's `AGENTS.md`? Each must quote its bold rules back without opening files | yes: the project's rules |
 | `audit-memory [--repo DIR]` | audits Claude Code project memory by default, or audits the specified shared memory repo | no |
 | `delegate DIR "task" [-y]` | runs one agent on a task in a throwaway Git worktree; shows the diff, never merges or commits | yes: the task, plus whatever the agent reads |
-| `doctor` | setup health: tools, permission drift across projects, memory settings | no |
+| `doctor` | setup health: tools, permission drift across projects, memory settings, actionable `fix:` lines | no |
 | `init`, `agents`, `log [N]` | config and the send log | no |
 
 Interactive terminals prompt `[y/N]` before sending; non-interactive scripts require `-y` / `--yes`.
 Modifiers: `--dry-run` (print the payload instead of sending), `--full` (don't truncate it),
-`-v`/`--verify` on `review`/`diff-review` (uses `"verifiers"` from `agents.json` if configured), `--repeat N` on `ask`/`review` (run N times and report which
+`-v`/`--verify` on `review`/`diff-review` (uses `"verifiers"` from `agents.json` if configured),
+`--sandbox [bwrap|off]` on `ask`/`review`/`diff-review` (Linux `bubblewrap` read-isolation),
+`--repeat N` on `ask`/`review` (run N times and report which
 answers changed between runs — a cheap check on how stable an opinion is),
 `--group NAME` / `--agents a,b,c`.
 
@@ -116,10 +118,12 @@ the same subscription:
             "agy":            {"kind": "agy"}},
  "groups": {"default": ["claude-haiku", "codex"],
             "trio":    ["claude-haiku", "claude-skeptic", "codex"]},
- "verifiers": ["agy"]}
+ "verifiers": ["agy"],
+ "sandbox": "bwrap",
+ "sandbox_hide": ["~/private-notes"]}
 ```
 
-Optional top-level `"verifiers": ["agy"]` sets the default verification pool used when `-v` / `--verify` is passed without `--verifiers`.
+Optional top-level `"verifiers": ["agy"]` sets the default verification pool used when `-v` / `--verify` is passed without `--verifiers`. Optional `"sandbox": "bwrap"` enables Linux `bubblewrap` read-isolation by default, and `"sandbox_hide"` (or colon-separated `AGENT_SETUP_SANDBOX_HIDE`) hides extra folders from sandboxed agents.
 
 Kinds: `claude`, `codex`, `hermes`, `agy`, `dsh`, or `custom` with a `cmd` list containing `{prompt}`.
 Config lives in `~/.config/agent-setup/agents.json`, outside this repo.
@@ -152,11 +156,10 @@ supports the verdict. The dry run names the reviewer and verifier pools before a
 `--dry-run` shows the prompt this tool builds. Individual agent roles can add text, and agents
 may open files after launch. Claude is launched with no tools (`--tools ""`) and Hermes with one toolset,
 while **Codex (`--sandbox read-only`) and Antigravity (`agy -p --disable-slash-commands --sandbox`)
-constrain writes/shell execution, not file reads** — so either can open other files on this machine
-and send what it reads to its provider. "Do not use tools" in a prompt is a request, not a lock.
+constrain writes/shell execution, not file reads** — so without `--sandbox`, either can open other files
+on this machine and send what it reads to its provider. "Do not use tools" in a prompt is a request, not a lock.
 
-The "sends data out" column is therefore a lower bound for commands that use Codex or `agy`, and the
-real reach is untested. For anything private, use a tool-disabled Claude group (`--agents claude`).
+On Linux with `bubblewrap` (`bwrap`), pass `--sandbox` (or set `"sandbox": "bwrap"`) on `ask`, `review`, and `diff-review` to mount `/` read-only, mask `~/.ssh`, `~/.aws`, `~/.kube`, `~/.gnupg`, `~/.claude/projects`, `~/.codex/sessions`, the target repo/file directory, and any `sandbox_hide` / `AGENT_SETUP_SANDBOX_HIDE` paths with empty `tmpfs` mounts while keeping provider network access. Note that unhidden folders in `$HOME` stay readable unless listed in `sandbox_hide` (needed so user-installed CLIs in `~/.local/bin` and `~/.nvm` resolve), and `--sandbox` is Linux-only (macOS fails closed if `bwrap` is requested). For maximum isolation without `bwrap`, use a tool-disabled Claude group (`--agents claude`).
 
 Other limits, stated rather than hidden:
 
