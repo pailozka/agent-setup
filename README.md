@@ -81,21 +81,22 @@ diff --git a/README.md b/README.md
 
 | Command | What it does | Sends data out? |
 |---|---|---|
-| `ask "Q" --yes` | one decision question to every agent; prints each pick, reason, risk and what it could not verify | yes: the question |
-| `review FILE --yes` | one file to every agent; up to 5 problems each | yes: the file |
-| `diff-review [DIR] [--range A..B] --yes` | groups findings by location and reports reviewer status and skipped files | yes: the diff and opted-in untracked text |
-| `check PROJECT --yes` | do the agents actually *load* a project's `AGENTS.md`? Each must quote its bold rules back without opening files | yes: the project's rules |
+| `ask "Q" [-y]` | one decision question to every agent; prints each pick, reason, risk and what it could not verify | yes: the question |
+| `review FILE [-y]` | one file to every agent; up to 5 problems each | yes: the file |
+| `diff-review [DIR] [--range A..B] [-u] [-v] [-y]` | alias `dr`; groups findings by location and reports reviewer status and skipped files | yes: the diff and opted-in untracked text |
+| `check PROJECT [-y]` | do the agents actually *load* a project's `AGENTS.md`? Each must quote its bold rules back without opening files | yes: the project's rules |
 | `audit-memory [--repo DIR]` | audits Claude Code project memory by default, or audits the specified shared memory repo | no |
-| `delegate DIR "task" --yes` | runs one agent on a task in a throwaway Git worktree; shows the diff, never merges or commits | yes: the task, plus whatever the agent reads |
+| `delegate DIR "task" [-y]` | runs one agent on a task in a throwaway Git worktree; shows the diff, never merges or commits | yes: the task, plus whatever the agent reads |
 | `doctor` | setup health: tools, permission drift across projects, memory settings | no |
 | `init`, `agents`, `log [N]` | config and the send log | no |
 
+Interactive terminals prompt `[y/N]` before sending; non-interactive scripts require `-y` / `--yes`.
 Modifiers: `--dry-run` (print the payload instead of sending), `--full` (don't truncate it),
-`--verify` on `review`/`diff-review`, `--repeat N` on `ask`/`review` (run N times and report which
+`-v`/`--verify` on `review`/`diff-review` (uses `"verifiers"` from `agents.json` if configured), `--repeat N` on `ask`/`review` (run N times and report which
 answers changed between runs — a cheap check on how stable an opinion is),
 `--group NAME` / `--agents a,b,c`.
 
-For a working-tree diff, pass `--include-untracked` to include new, non-ignored UTF-8 text files.
+For a working-tree diff, pass `-u` / `--include-untracked` to include new, non-ignored UTF-8 text files.
 The Coverage section lists included and skipped untracked files and any binary changes whose contents were skipped.
 Pass `--verbose` to see each diff reviewer's full response.
 
@@ -111,10 +112,14 @@ the same subscription:
 {"agents": {"claude-haiku":   {"kind": "claude", "model": "haiku"},
             "claude-skeptic": {"kind": "claude", "model": "sonnet",
                                "role": "You are a skeptical methodologist."},
-            "codex":          {"kind": "codex"}},
- "groups":  {"default": ["claude-haiku", "codex"],
-             "trio":    ["claude-haiku", "claude-skeptic", "codex"]}}
+            "codex":          {"kind": "codex"},
+            "agy":            {"kind": "agy"}},
+ "groups": {"default": ["claude-haiku", "codex"],
+            "trio":    ["claude-haiku", "claude-skeptic", "codex"]},
+ "verifiers": ["agy"]}
 ```
+
+Optional top-level `"verifiers": ["agy"]` sets the default verification pool used when `-v` / `--verify` is passed without `--verifiers`.
 
 Kinds: `claude`, `codex`, `hermes`, `agy`, `dsh`, or `custom` with a `cmd` list containing `{prompt}`.
 Config lives in `~/.config/agent-setup/agents.json`, outside this repo.

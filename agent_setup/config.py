@@ -80,6 +80,14 @@ def pick_names(conf, agents, group):
     return names
 
 
+def default_verifiers(conf):
+    raw = conf.get("verifiers")
+    if not raw:
+        return None
+    text = ",".join(str(x) for x in raw) if isinstance(raw, list) else str(raw)
+    return pick_names(conf, text, None)
+
+
 def agents_cmd():
     conf = load_conf()
     src = CONF if CONF.exists() else "built-in default (run `agent-setup init` to create a config)"
@@ -97,6 +105,10 @@ def agents_cmd():
         )
     for g, m in conf.get("groups", {}).items():
         print(f"  group {g}: {', '.join(m)}")
+    verifiers = conf.get("verifiers")
+    if verifiers:
+        items = verifiers if isinstance(verifiers, list) else [x.strip() for x in str(verifiers).split(",") if x.strip()]
+        print(f"  verifiers: {', '.join(items)}")
     return 0
 
 

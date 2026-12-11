@@ -783,5 +783,86 @@ class AgentCmd(unittest.TestCase):
             config.pick_names({"agents": {"a": {}}, "groups": {}}, None, "nogroup")
 
 
+class UxShortcutsAndConfirm(unittest.TestCase):
+    def test_dr_alias_short_flags_and_configured_verifiers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            conf_dir = home / ".config/agent-setup"
+            conf_dir.mkdir(parents=True)
+            (conf_dir / "agents.json").write_text(
+                json.dumps(
+                    {
+                        "agents": {
+                            "claude": {"kind": "claude"},
+                            "codex": {"kind": "codex"},
+                            "agy": {"kind": "agy"},
+                        },
+                        "groups": {"default": ["claude"]},
+                        "verifiers": ["agy"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            env = {**os.environ, "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull}
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], env=env, check=True)
+            (repo / "app.py").write_text("return 1\n", encoding="utf-8")
+
+            r = subprocess.run(
+                [sys.executable, str(CLI), "dr", str(repo), "-u", "-v", "--dry-run"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("=== UNTRACKED FILE app.py ===", r.stdout)
+            self.assertIn("Verifier pool: agy", r.stdout)
+
+            override = subprocess.run(
+                [sys.executable, str(CLI), "dr", str(repo), "-u", "-v", "--verifiers", "codex", "--dry-run"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(override.returncode, 0, override.stderr)
+            self.assertIn("Verifier pool: codex", override.stdout)
+
+    def test_confirm_send_yes_tty_and_noninteractive(self):
+        with mock.patch.object(sys.stdin, "readline") as rl:
+            runners.confirm_send("Send?", "must pass --yes", True)
+            rl.assert_not_called()
+
+        with (
+            mock.patch.object(sys.stdin, "isatty", return_value=False),
+            mock.patch.object(sys.stderr, "isatty", return_value=False),
+        ):
+            with self.assertRaisesRegex(SystemExit, "must pass --yes"):
+                runners.confirm_send("Send?", "must pass --yes", False)
+
+        for ans in ("y\n", "YES\n"):
+            err = io.StringIO()
+            with (
+                mock.patch.object(sys.stdin, "isatty", return_value=True),
+                mock.patch.object(sys.stdin, "readline", return_value=ans),
+                mock.patch.object(sys, "stderr", err),
+                mock.patch.object(err, "isatty", return_value=True),
+            ):
+                runners.confirm_send("Send?", "must pass --yes", False)
+            self.assertIn("Send? [y/N] ", err.getvalue())
+
+        for ans in ("\n", "n\n"):
+            err = io.StringIO()
+            with (
+                mock.patch.object(sys.stdin, "isatty", return_value=True),
+                mock.patch.object(sys.stdin, "readline", return_value=ans),
+                mock.patch.object(sys, "stderr", err),
+                mock.patch.object(err, "isatty", return_value=True),
+            ):
+                with self.assertRaisesRegex(SystemExit, "cancelled\\."):
+                    runners.confirm_send("Send?", "must pass --yes", False)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -158,6 +158,20 @@ def build_cmds(prompt, cwd="/tmp", names=None, *, conf=None, ignore_rules=True):
     return {n: agent_cmd(n, conf["agents"][n], prompt, cwd, ignore_rules=ignore_rules) for n in names}
 
 
+def confirm_send(summary, refusal, yes):
+    """Proceed if --yes, prompt on interactive TTY, or exit with refusal non-interactively."""
+    if yes:
+        return
+    if sys.stdin.isatty() and sys.stderr.isatty():
+        sys.stderr.write(f"{summary} [y/N] ")
+        sys.stderr.flush()
+        ans = sys.stdin.readline()
+        if ans.strip().lower() in ("y", "yes"):
+            return
+        sys.exit("cancelled.")
+    sys.exit(refusal)
+
+
 def log_send(kind, names, text):
     """Record that a send was attempted (metadata only: the hash covers the raw input, not the wrapper prompt). Never aborts the send."""
     h = hashlib.sha256(text.encode()).hexdigest()[:12]
@@ -196,8 +210,11 @@ def check(project, yes, dry, names=None, *, conf=None):
     if dry:
         print(f"project: {project}\nexpects any of: {can}\nwould ask: {', '.join(cmds)}")
         return 0
-    if not yes:
-        sys.exit(f"check sends the project's rules to {', '.join(cmds)}. Re-run with --yes (or --dry-run).")
+    confirm_send(
+        f"Send {project.name}'s AGENTS.md rule check to {', '.join(cmds)}?",
+        f"check sends the project's rules to {', '.join(cmds)}. Re-run with --yes (or --dry-run).",
+        yes,
+    )
     log_send("check", list(cmds), CQ)
     with ThreadPoolExecutor(8) as ex:
 
@@ -455,9 +472,13 @@ def review(f, yes, dry, names=None, repeat=1, verify=False, full=False, *, verif
         if verify:
             preview_verification(pool)
         return 0
-    if not yes:
-        targets = f" and may send it to verifiers {', '.join(pool)}" if verify else ""
-        sys.exit(f"review sends the file to {', '.join(cmds)}{targets}. Re-run with --yes (or --dry-run).")
+    targets = f" and may send it to verifiers {', '.join(pool)}" if verify else ""
+    summary_verifiers = f" (verifiers: {', '.join(pool)})" if verify else ""
+    confirm_send(
+        f"Send {f.name} ({len(txt)} chars) to {', '.join(cmds)}{summary_verifiers}?",
+        f"review sends the file to {', '.join(cmds)}{targets}. Re-run with --yes (or --dry-run).",
+        yes,
+    )
     sent = txt if focus is None else focus + "\n" + txt
     log_send("review" + (f" x{repeat}" if repeat > 1 else ""), list(cmds), sent)
     rounds = run_rounds(cmds, "reviewing", repeat)
@@ -496,8 +517,11 @@ def ask(q, yes, dry, names=None, repeat=1, full=False):
         print(f"would send {len(q)} chars to: {', '.join(cmds)}" + (f", {repeat} times each" if repeat > 1 else ""))
         preview(prompt, full)
         return 0
-    if not yes:
-        sys.exit(f"ask sends the question to {', '.join(cmds)}. No secrets in it. Re-run with --yes (or --dry-run).")
+    confirm_send(
+        f"Send question ({len(q)} chars) to {', '.join(cmds)}?",
+        f"ask sends the question to {', '.join(cmds)}. No secrets in it. Re-run with --yes (or --dry-run).",
+        yes,
+    )
     log_send("ask" + (f" x{repeat}" if repeat > 1 else ""), list(cmds), q)
     rounds = run_rounds(cmds, f"asking {len(cmds)} agents", repeat)
     res = rounds[0]
@@ -576,8 +600,11 @@ def delegate(d, task, agent, yes, dry):
             f"run {agent} ({kind}) there with the task ({len(task)} chars), then show the diff. Never merges or commits."
         )
         return 0
-    if not yes:
-        sys.exit("delegate sends the task to the agent's provider and lets it edit a throwaway worktree. Re-run with --yes (or --dry-run).")
+    confirm_send(
+        f"Create worktree of {d.name} at HEAD and run {agent} ({kind})?",
+        "delegate sends the task to the agent's provider and lets it edit a throwaway worktree. Re-run with --yes (or --dry-run).",
+        yes,
+    )
     before = _git(d, "status", "--porcelain")
     wt, branch = make_worktree(d, agent)
     log_send("delegate", [agent], task)
@@ -794,9 +821,13 @@ def diff_review(
             preview_verification(pool)
         print_diff_coverage(included, skipped, binary)
         return 0
-    if not yes:
-        targets = f" and may send it to verifiers {', '.join(pool)}" if verify else ""
-        sys.exit(f"diff-review sends the review input to {', '.join(names)}{targets}. Re-run with --yes (or --dry-run).")
+    targets = f" and may send it to verifiers {', '.join(pool)}" if verify else ""
+    summary_verifiers = f" (verifiers: {', '.join(pool)})" if verify else ""
+    confirm_send(
+        f"Send {len(source)} chars from {root.name} to {', '.join(names)}{summary_verifiers}?",
+        f"diff-review sends the review input to {', '.join(names)}{targets}. Re-run with --yes (or --dry-run).",
+        yes,
+    )
     cmds = build_cmds(DQ + source, "/tmp", names, conf=conf)
     log_send("diff-review", names, source)
     results = run_rounds(cmds, "reviewing diff", 1)[0]
